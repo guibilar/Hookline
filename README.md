@@ -94,3 +94,7 @@ tools/Hookline.LoadTest/  the proof
 ```
 
 For work on the dashboard: `docker compose up -d`, then `npm start` in `dashboard/`.
+
+## License
+
+[MIT](LICENSE)
