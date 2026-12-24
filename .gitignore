@@ -1,0 +1,10 @@
+bin/
+obj/
+node_modules/
+dist/
+.angular/
+.env
+.vs/
+.idea/
+TestResults/
+src/Hookline.Api/wwwroot/

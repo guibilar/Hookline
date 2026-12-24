@@ -1,0 +1,351 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Json;
+using Dapper;
+using Hookline.Core;
+using Hookline.Core.Delivery;
+using Hookline.Core.Security;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace Hookline.Tests;
+
+public class DeliveryTests
+{
+    [Fact]
+    public async Task One_event_reaches_two_endpoints_with_valid_signatures()
+    {
+        await using var system = await TestSystem.StartAsync();
+        await using var first = await TestReceiver.StartAsync();
+        await using var second = await TestReceiver.StartAsync();
+        var tenant = await system.CreateTenantAsync();
+        var (_, firstSecret) = await tenant.AddEndpointAsync(first.Url);
+        var (_, secondSecret) = await tenant.AddEndpointAsync(second.Url);
+        await system.StartWorkerAsync();
+
+        var id = await tenant.SendEventAsync(payload: new { name = "Zoë" });
+        await Wait.ForAsync(() => first.Requests.Count == 1 && second.Requests.Count == 1, () => "The event did not arrive.");
+
+        foreach (var (receiver, secret) in new[] { (first, firstSecret), (second, secondSecret) })
+        {
+            var r = receiver.Requests.Single();
+            Assert.Equal(id.ToString(), r.Id);
+            Assert.True(WebhookSignature.Verify(secret, r.Id, r.Timestamp, r.Signature, r.Body, DateTimeOffset.UtcNow));
+            Assert.Contains("\"type\":\"order.paid\"", r.Body);
+            Assert.DoesNotContain("traceparent", r.HeaderNames, StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task A_failed_delivery_is_tried_again_with_the_same_id_and_body()
+    {
+        await using var system = await TestSystem.StartAsync();
+        await using var receiver = await TestReceiver.StartAsync();
+        receiver.Handler = (_, http) => { http.Response.StatusCode = receiver.Requests.Count < 3 ? 500 : 200; return Task.CompletedTask; };
+        var tenant = await system.CreateTenantAsync();
+        await tenant.AddEndpointAsync(receiver.Url);
+        await system.StartWorkerAsync();
+
+        var id = await tenant.SendEventAsync();
+        var delivery = await tenant.WaitForStatusAsync(id, "succeeded");
+
+        Assert.Equal(3, delivery.GetProperty("attemptCount").GetInt32());
+        Assert.Single(receiver.Requests.Select(r => (r.Id, r.Body)).Distinct());
+        var attempts = (await tenant.GetAsync($"/v1/events/{id}")).GetProperty("attempts").EnumerateArray();
+        Assert.Equal([500, 500, 200], attempts.Select(a => a.GetProperty("statusCode").GetInt32()));
+    }
+
+    [Fact]
+    public async Task A_delivery_dies_after_the_last_attempt_and_a_replay_sends_it_again()
+    {
+        await using var system = await TestSystem.StartAsync();
+        await using var receiver = await TestReceiver.StartAsync(500);
+        var tenant = await system.CreateTenantAsync();
+        var (endpoint, _) = await tenant.AddEndpointAsync(receiver.Url);
+        await system.StartWorkerAsync();
+
+        var ids = new[] { await tenant.SendEventAsync(), await tenant.SendEventAsync() };
+        foreach (var id in ids) await tenant.WaitForStatusAsync(id, "dead");
+        Assert.Equal(6, receiver.Requests.Count);
+        Assert.Equal(2, (await tenant.GetAsync("/v1/endpoints"))[0].GetProperty("deadCount").GetInt32());
+
+        receiver.Handler = (_, _) => Task.CompletedTask;
+        var one = (await tenant.DeliveryAsync(ids[0])).GetProperty("id").GetGuid();
+        Assert.Equal(HttpStatusCode.Accepted, (await tenant.Client.PostAsync($"/v1/deliveries/{one}/replay", null)).StatusCode);
+        await tenant.WaitForStatusAsync(ids[0], "succeeded");
+
+        // The range replay takes only the dead one.
+        var range = await TestTenant.ReadAsync(await tenant.Client.PostAsJsonAsync($"/v1/endpoints/{endpoint}/replay",
+            new { from = DateTime.UtcNow.AddHours(-1), to = DateTime.UtcNow.AddHours(1) }));
+        Assert.Equal(1, range.GetProperty("count").GetInt32());
+        await tenant.WaitForStatusAsync(ids[1], "succeeded");
+    }
+
+    [Fact]
+    public async Task After_a_rotation_both_secrets_are_valid_and_without_overlap_only_the_new_one()
+    {
+        await using var system = await TestSystem.StartAsync();
+        await using var receiver = await TestReceiver.StartAsync();
+        var tenant = await system.CreateTenantAsync();
+        var (endpoint, old) = await tenant.AddEndpointAsync(receiver.Url);
+        await system.StartWorkerAsync();
+
+        async Task<(string Secret, Received Request)> RotateAndSendAsync(double hours)
+        {
+            var secret = (await TestTenant.ReadAsync(await tenant.Client.PostAsJsonAsync(
+                $"/v1/endpoints/{endpoint}/rotate-secret", new { overlapHours = hours }))).GetProperty("secret").GetString()!;
+            var id = await tenant.SendEventAsync();
+            await tenant.WaitForStatusAsync(id, "succeeded");
+            return (secret, receiver.Requests.Single(r => r.Id == id.ToString()));
+        }
+        static bool Valid(string secret, Received r) =>
+            WebhookSignature.Verify(secret, r.Id, r.Timestamp, r.Signature, r.Body, DateTimeOffset.UtcNow);
+
+        var second = await RotateAndSendAsync(1);
+        Assert.True(Valid(old, second.Request) && Valid(second.Secret, second.Request));
+        var third = await RotateAndSendAsync(0);
+        Assert.True(Valid(third.Secret, third.Request));
+        Assert.False(Valid(old, third.Request) || Valid(second.Secret, third.Request));
+    }
+
+    [Fact]
+    public async Task A_redirect_is_not_followed()
+    {
+        await using var system = await TestSystem.StartAsync();
+        await using var target = await TestReceiver.StartAsync();
+        await using var receiver = await TestReceiver.StartAsync();
+        receiver.Handler = (_, http) => { http.Response.Redirect(target.Url, permanent: false); http.Response.StatusCode = 307; return Task.CompletedTask; };
+        var tenant = await system.CreateTenantAsync();
+        await tenant.AddEndpointAsync(receiver.Url);
+        await system.StartWorkerAsync();
+
+        var delivery = await tenant.WaitForStatusAsync(await tenant.SendEventAsync(), "dead");
+        Assert.Equal(307, delivery.GetProperty("lastStatusCode").GetInt32());
+        Assert.Empty(target.Requests);
+    }
+
+    [Fact]
+    public async Task A_name_that_changes_to_a_private_address_is_blocked()
+    {
+        await using var system = await TestSystem.StartAsync();
+        await using var receiver = await TestReceiver.StartAsync();
+        var port = new Uri(receiver.Url).Port;
+        var tenant = await system.CreateTenantAsync();
+        // The name passes the check of the API. Later, the DNS answers with a private address.
+        await tenant.AddEndpointAsync($"http://rebind.example:{port}/hook");
+        await system.StartWorkerAsync(new FixedResolver(IPAddress.Loopback));
+
+        var delivery = await tenant.WaitForStatusAsync(await tenant.SendEventAsync(), "dead");
+        Assert.Equal("blocked_address", delivery.GetProperty("lastError").GetString());
+        Assert.Empty(receiver.Requests);
+    }
+
+    [Fact]
+    public async Task A_result_after_the_lease_does_not_change_the_delivery()
+    {
+        await using var system = await TestSystem.StartAsync();
+        var tenant = await system.CreateTenantAsync();
+        await tenant.AddEndpointAsync("http://example.com/");
+        var id = await tenant.SendEventAsync();
+        // No worker runs here. The test is both workers.
+        using var host = Hookline.Worker.WorkerProgram.Build([], b =>
+            Microsoft.Extensions.Configuration.MemoryConfigurationBuilderExtensions.AddInMemoryCollection(b.Configuration, system.Settings));
+        var queue = host.Services.GetRequiredService<DeliveryQueue>();
+
+        var slow = Assert.Single(await queue.ClaimAsync(10, default));
+        Assert.Empty(await queue.ClaimAsync(10, default));
+        await using (var db = await system.Db.OpenConnectionAsync())
+            await db.ExecuteAsync("update deliveries set next_attempt_at = now() - interval '1 second'");
+        var next = Assert.Single(await queue.ClaimAsync(10, default));
+
+        var failure = new AttemptResult(DateTime.UtcNow, 1, 500, "http_status", null);
+        Assert.Equal("succeeded", await queue.CompleteAsync(next, new AttemptResult(DateTime.UtcNow, 1, 200, null, null), default));
+        Assert.Null(await queue.CompleteAsync(slow, failure, default));
+        Assert.Equal("succeeded", (await tenant.DeliveryAsync(id)).GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task One_trace_has_the_intake_and_every_attempt()
+    {
+        var spans = new ConcurrentQueue<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = s => s.Name is Telemetry.Name or "Microsoft.AspNetCore",
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = spans.Enqueue,
+        };
+        ActivitySource.AddActivityListener(listener);
+        await using var system = await TestSystem.StartAsync();
+        await using var receiver = await TestReceiver.StartAsync(500);
+        var tenant = await system.CreateTenantAsync();
+        await tenant.AddEndpointAsync(receiver.Url);
+        await system.StartWorkerAsync();
+
+        var id = await tenant.SendEventAsync();
+        await tenant.WaitForStatusAsync(id, "dead");
+
+        var trace = (await tenant.GetAsync($"/v1/events/{id}")).GetProperty("traceId").GetString();
+        await Wait.ForAsync(() => spans.Count(s => s.TraceId.ToString() == trace && s.OperationName == "webhook.deliver") == 3,
+            () => "The trace does not have three attempts.");
+        Assert.Contains(spans, s => s.TraceId.ToString() == trace && s.Kind == ActivityKind.Server);
+    }
+
+    [Fact]
+    public async Task Old_events_are_deleted_but_pending_work_is_kept()
+    {
+        await using var system = await TestSystem.StartAsync();
+        var tenant = await system.CreateTenantAsync();
+        await tenant.AddEndpointAsync("http://example.com/");
+        var (done, pending, recent) = (await tenant.SendEventAsync(), await tenant.SendEventAsync(), await tenant.SendEventAsync());
+        await using var db = await system.Db.OpenConnectionAsync();
+        await db.ExecuteAsync("""
+            update deliveries set status = 'succeeded' where event_id <> @pending;
+            update events set created_at = now() - interval '31 days' where id <> @recent;
+            """, new { pending, recent });
+
+        using var host = Hookline.Worker.WorkerProgram.Build([], b =>
+            Microsoft.Extensions.Configuration.MemoryConfigurationBuilderExtensions.AddInMemoryCollection(b.Configuration, system.Settings));
+        Assert.Equal(1, await host.Services.GetRequiredService<DeliveryQueue>().DeleteExpiredAsync(100, default));
+        Assert.Equal(HttpStatusCode.NotFound, (await tenant.Client.GetAsync($"/v1/events/{done}")).StatusCode);
+        await tenant.DeliveryAsync(pending);
+        await tenant.DeliveryAsync(recent);
+    }
+
+    private sealed class FixedResolver(IPAddress address) : IHostResolver
+    {
+        public Task<IPAddress[]> ResolveAsync(string host, CancellationToken ct) => Task.FromResult(new[] { address });
+    }
+}
+
+public class IsolationTests
+{
+    [Fact]
+    public async Task An_endpoint_never_gets_more_parallel_requests_than_its_limit_with_two_workers()
+    {
+        await using var system = await TestSystem.StartAsync();
+        await using var receiver = await TestReceiver.StartAsync();
+        int now = 0, most = 0;
+        receiver.Handler = async (_, _) =>
+        {
+            var current = Interlocked.Increment(ref now);
+            InterlockedMax(ref most, current);
+            await Task.Delay(20);
+            Interlocked.Decrement(ref now);
+        };
+        var tenant = await system.CreateTenantAsync();
+        await tenant.AddEndpointAsync(receiver.Url, maxConcurrency: 3);
+        for (var i = 0; i < 60; i++) await tenant.SendEventAsync();
+        await Task.WhenAll(system.StartWorkerAsync(), system.StartWorkerAsync());
+
+        await Wait.ForAsync(() => receiver.Requests.Count >= 60, () => $"Only {receiver.Requests.Count} arrived.");
+        Assert.Equal(60, receiver.Requests.Select(r => r.Id).Distinct().Count());
+        Assert.InRange(most, 2, 3);
+    }
+
+    [Fact]
+    public async Task A_slow_endpoint_does_not_delay_a_healthy_one()
+    {
+        await using var system = await TestSystem.StartAsync(("MaxParallel", "10"));
+        await using var slow = await TestReceiver.StartAsync();
+        await using var healthy = await TestReceiver.StartAsync();
+        slow.Handler = (_, http) => Task.Delay(Timeout.Infinite, http.RequestAborted).ContinueWith(_ => { });
+        var tenant = await system.CreateTenantAsync();
+        await tenant.AddEndpointAsync(slow.Url, ["slow"], maxConcurrency: 5);
+        await tenant.AddEndpointAsync(healthy.Url, ["healthy"]);
+        for (var i = 0; i < 100; i++) await tenant.SendEventAsync("slow");
+        await system.StartWorkerAsync();
+        await Wait.ForAsync(() => slow.Requests.Count >= 5, () => "The slow endpoint got no requests.");
+
+        // The queue holds 100 older deliveries, and each takes the full timeout of one second.
+        var clock = Stopwatch.StartNew();
+        for (var i = 0; i < 20; i++) await tenant.SendEventAsync("healthy");
+        await Wait.ForAsync(() => healthy.Requests.Count == 20, () => "The healthy endpoint waits.", 5);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(3), $"It took {clock.Elapsed}.");
+    }
+
+    [Fact]
+    public async Task The_circuit_opens_then_tests_with_one_request_and_closes()
+    {
+        await using var system = await TestSystem.StartAsync(("CircuitThreshold", "3"), ("CircuitCooldown", "00:00:01.5"), ("MaxAttempts", "20"));
+        await using var receiver = await TestReceiver.StartAsync(500);
+        var tenant = await system.CreateTenantAsync();
+        await tenant.AddEndpointAsync(receiver.Url, maxConcurrency: 1);
+        var ids = new List<Guid>();
+        for (var i = 0; i < 5; i++) ids.Add(await tenant.SendEventAsync());
+        await system.StartWorkerAsync();
+
+        async Task<string?> CircuitAsync() => (await tenant.GetAsync("/v1/endpoints"))[0].GetProperty("circuit").GetString();
+        await Wait.ForAsync(async () => await CircuitAsync() == "open", () => "The circuit did not open.");
+        Assert.Equal(3, receiver.Requests.Count);
+        await Task.Delay(700);
+        Assert.Equal(3, receiver.Requests.Count);
+
+        await Wait.ForAsync(() => receiver.Requests.Count == 4, () => "No test request came.");
+        await Task.Delay(500);
+        Assert.Equal(4, receiver.Requests.Count);
+
+        receiver.Handler = (_, _) => Task.CompletedTask;
+        foreach (var id in ids) await tenant.WaitForStatusAsync(id, "succeeded");
+        Assert.Equal("closed", await CircuitAsync());
+    }
+
+    private static void InterlockedMax(ref int target, int value)
+    {
+        int seen;
+        while (value > (seen = Volatile.Read(ref target)) && Interlocked.CompareExchange(ref target, value, seen) != seen) { }
+    }
+}
+
+public class CrashTests
+{
+    // The build folder of the worker itself: the test folder does not have all its DLLs.
+    private static readonly string WorkerDll = Path.Combine(AppContext.BaseDirectory
+        .Replace(Path.Combine("tests", "Hookline.Tests"), Path.Combine("src", "Hookline.Worker")), "Hookline.Worker.dll");
+
+    [Fact]
+    public async Task An_event_arrives_after_its_worker_is_killed_in_the_middle_of_the_delivery()
+    {
+        await using var system = await TestSystem.StartAsync();
+        await using var receiver = await TestReceiver.StartAsync();
+        var firstArrived = new TaskCompletionSource();
+        receiver.Handler = async (_, http) =>
+        {
+            if (receiver.Requests.Count > 1) return;
+            firstArrived.TrySetResult();
+            try { await Task.Delay(Timeout.Infinite, http.RequestAborted); } catch (OperationCanceledException) { }
+        };
+        var tenant = await system.CreateTenantAsync();
+        await tenant.AddEndpointAsync(receiver.Url);
+        var id = await tenant.SendEventAsync();
+
+        // A real process, so that the kill is a real one: no cleanup code runs.
+        var start = new ProcessStartInfo("dotnet", [WorkerDll])
+        { RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var (key, value) in system.Settings) start.Environment[key.Replace(":", "__")] = value;
+        // A long timeout: the request is still open when the kill comes.
+        start.Environment["Hookline__RequestTimeout"] = "00:00:20";
+        start.Environment["Hookline__Lease"] = "00:00:40";
+        using (var worker = Process.Start(start)!)
+        {
+            worker.OutputDataReceived += (_, _) => { };
+            worker.BeginOutputReadLine();
+            worker.BeginErrorReadLine();
+            await firstArrived.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            worker.Kill();
+            await worker.WaitForExitAsync();
+        }
+        Assert.Equal("pending", (await tenant.DeliveryAsync(id)).GetProperty("status").GetString());
+
+        await system.StartWorkerAsync();
+        await Task.Delay(300);
+        Assert.Single(receiver.Requests); // The lease still protects the delivery.
+
+        // Do not wait 40 seconds: end the lease now.
+        await using (var db = await system.Db.OpenConnectionAsync())
+            await db.ExecuteAsync("update deliveries set next_attempt_at = now()");
+        var delivery = await tenant.WaitForStatusAsync(id, "succeeded");
+        Assert.Equal(1, delivery.GetProperty("expiredLeases").GetInt32());
+        Assert.Equal(2, receiver.Requests.Count);
+        Assert.Single(receiver.Requests.Select(r => r.Id).Distinct());
+    }
+}

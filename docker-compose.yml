@@ -1,0 +1,50 @@
+# The local system. All ports are open on this machine only.
+# The keys and passwords here are for local use. Do not use them on a server.
+x-hookline: &hookline
+  Hookline__ConnectionString: Host=db;Username=hookline;Password=hookline;Database=hookline;Maximum Pool Size=30;Gss Encryption Mode=Disable
+  Hookline__MasterKey: ${HOOKLINE_MASTER_KEY:-bG9jYWwtZGV2ZWxvcG1lbnQta2V5LTMyLWJ5dGVzISE=}
+  Hookline__AdminKey: ${HOOKLINE_ADMIN_KEY:-local-admin}
+  Hookline__RequireHttps: "false"
+  Hookline__AllowedPrivateHosts__0: receiver
+  # Shorter than the defaults, so that the demo shows retries, a paused endpoint and dead deliveries in a minute.
+  Hookline__MaxAttempts: "3"
+  Hookline__BackoffBase: "00:00:02"
+  Hookline__CircuitCooldown: "00:00:10"
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://telemetry:18889
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment: { POSTGRES_USER: hookline, POSTGRES_PASSWORD: hookline }
+    ports: ["127.0.0.1:5440:5432"]
+    volumes: [db:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hookline"]
+      interval: 2s
+      retries: 20
+
+  api:
+    build: { context: ., target: api }
+    environment: *hookline
+    ports: ["127.0.0.1:5080:8080"]
+    depends_on: { db: { condition: service_healthy } }
+
+  worker:
+    build: { context: ., target: worker }
+    environment: *hookline
+    deploy: { replicas: 2 }
+    stop_grace_period: 30s
+    depends_on: { db: { condition: service_healthy } }
+    restart: unless-stopped
+
+  receiver:
+    build: { context: ., target: receiver }
+
+  # Traces and metrics: http://localhost:18888
+  telemetry:
+    image: mcr.microsoft.com/dotnet/aspire-dashboard:latest
+    environment: { ASPIRE_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS: "true" }
+    ports: ["127.0.0.1:18888:18888"]
+
+volumes:
+  db:

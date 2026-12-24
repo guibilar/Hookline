@@ -1,0 +1,7 @@
+**/bin
+**/obj
+**/node_modules
+**/.angular
+src/Hookline.Api/wwwroot
+.git
+.env
