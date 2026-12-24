@@ -1,0 +1,79 @@
+import { BROKEN, HEALTHY, expect, row, test } from './fixtures';
+
+test('a new delivery appears without a reload', async ({ signedIn: page, tenant }) => {
+  await tenant.addEndpoint(HEALTHY);
+  await page.goto('/#/deliveries');
+  await expect(page.getByText('No deliveries yet.')).toBeVisible();
+
+  await tenant.send('order.paid');
+  await expect(row(page, 'order.paid')).toContainText('Delivered');
+  await expect(row(page, 'order.paid')).toContainText('HTTP 200');
+  // The page keeps "Replay" for dead deliveries.
+  await expect(page.getByRole('button', { name: 'Replay' })).toHaveCount(0);
+});
+
+test('the page shows a paused endpoint and why its deliveries wait', async ({ signedIn: page, tenant }) => {
+  await tenant.addPausedEndpoint();
+  await page.goto('/#/deliveries');
+
+  const notice = page.locator('.notice');
+  await expect(notice).toContainText(`${BROKEN} is paused after 3 failures in a row. 1 delivery waits.`);
+  await notice.getByRole('link', { name: 'Show them' }).click();
+  await expect(row(page, 'order.refunded')).toHaveCount(1);
+  await expect(row(page, 'order.refunded')).toContainText(/Waiting.*endpoint is paused/s);
+});
+
+test('the filters are in the URL, and Back returns to the earlier list', async ({ signedIn: page, tenant }) => {
+  await tenant.addPausedEndpoint();
+  const healthy = await tenant.addEndpoint(HEALTHY, { eventTypes: ['order.paid'] });
+  await tenant.send('order.paid');
+  await page.goto('/#/deliveries');
+  await expect(page.locator('tbody .status')).toHaveCount(3);
+
+  const tabs = page.getByRole('group', { name: 'Status' });
+  await expect(tabs.getByRole('link', { name: 'Waiting 1' })).toBeVisible();
+  await tabs.getByRole('link', { name: 'Dead 1' }).click();
+  await expect(page).toHaveURL(/status=dead/);
+  await expect(page.locator('tbody .status')).toHaveText(['Dead']);
+
+  await page.getByLabel('Endpoint').selectOption({ label: HEALTHY });
+  await expect(page).toHaveURL(new RegExp(`endpoint=${healthy}`));
+  await expect(page.getByText('No dead deliveries.')).toBeVisible();
+
+  // The link alone gives the same list.
+  await page.reload();
+  await expect(page.getByLabel('Endpoint')).toHaveValue(healthy);
+  await expect(page.getByText('No dead deliveries.')).toBeVisible();
+
+  await page.goBack();
+  await expect(page.locator('tbody .status')).toHaveText(['Dead']);
+  await expect(page.getByLabel('Endpoint')).toHaveValue('');
+});
+
+test('a dead delivery can be replayed from the list', async ({ signedIn: page, tenant }) => {
+  await tenant.addEndpoint(BROKEN);
+  await tenant.send('order.refunded');
+  await page.goto('/#/deliveries');
+  await expect(row(page, 'order.refunded')).toContainText(/Dead.*HTTP 503.*2 attempts/s);
+
+  await page.getByRole('button', { name: 'Replay' }).click();
+  // The endpoint fails a third time, so its circuit opens and the delivery waits.
+  await expect(row(page, 'order.refunded')).toContainText(/Waiting.*endpoint is paused/s);
+});
+
+test('more than one page of deliveries', async ({ signedIn: page, tenant }) => {
+  await tenant.addEndpoint(HEALTHY);
+  await tenant.send('first.event');
+  for (let i = 0; i < 50; i++) await tenant.send('later.event');
+  await page.goto('/#/deliveries');
+  await expect(page.locator('tbody .status')).toHaveCount(50);
+  await expect(row(page, 'first.event')).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Older' }).click();
+  await expect(page.locator('tbody .status')).toHaveCount(1);
+  await expect(row(page, 'first.event')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Older' })).toBeDisabled();
+
+  await page.getByRole('button', { name: 'Newer' }).click();
+  await expect(page.locator('tbody .status')).toHaveCount(50);
+});

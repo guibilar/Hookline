@@ -81,13 +81,24 @@ dotnet run --project tests/Hookline.Tests
 
 The tests start PostgreSQL in a container. To use a server that you have, set `HOOKLINE_TEST_DB` to a connection string of a user that can create databases.
 
+The dashboard has Playwright tests. They use the real API, a worker, a receiver and a new database, not mocks:
+
+```bash
+docker compose up -d db
+dotnet build -c Release
+cd dashboard
+npm ci && npm run build
+npx playwright install chromium
+npm run e2e
+```
+
 ## Layout
 
 ```
 src/Hookline.Core/        queue, worker, signatures, address check, SQL migrations
 src/Hookline.Api/         HTTP API, and the host of the dashboard
 src/Hookline.Worker/      worker process
-dashboard/                Angular
+dashboard/                Angular, with browser tests in e2e/
 samples/Hookline.Receiver/
 tests/Hookline.Tests/     unit tests, and tests with a real database, real HTTP and a real process kill
 tools/Hookline.LoadTest/  the proof

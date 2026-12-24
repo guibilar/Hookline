@@ -1,0 +1,7 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": { "strict": true, "allowJs": true, "noEmit": true, "types": ["node"], "lib": ["ES2022", "DOM"] },
+  "files": [],
+  "include": ["*.ts", "../playwright.config.ts"],
+  "references": []
+}

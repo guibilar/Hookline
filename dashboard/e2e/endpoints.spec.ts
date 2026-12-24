@@ -1,0 +1,89 @@
+import { BROKEN, HEALTHY, expect, row, test } from './fixtures';
+
+test('repair a broken endpoint: change its URL and replay its dead deliveries', async ({ signedIn: page, tenant }) => {
+  await tenant.addPausedEndpoint();
+  await page.goto('/#/endpoints');
+  const broken = row(page, BROKEN);
+  await expect(broken).toContainText(/Paused.*3 failures in a row, tries again in/s);
+  await expect(broken.getByRole('link', { name: '1 waiting' })).toBeVisible();
+  await expect(broken.getByRole('link', { name: '1 dead' })).toBeVisible();
+
+  await broken.getByRole('button', { name: 'Edit' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Edit endpoint' });
+  await expect(dialog.getByLabel('Event types')).toHaveValue('order.refunded');
+  await dialog.getByLabel('URL').fill(HEALTHY);
+  await dialog.getByRole('button', { name: 'Save changes' }).click();
+  await expect(dialog).toBeHidden();
+
+  // The new URL closes the circuit, so the delivery that waited goes out. The dead one needs the replay.
+  const repaired = page.locator('.endpoints > li');
+  await expect(repaired).toContainText('Healthy');
+  await expect(repaired.getByRole('link', { name: 'waiting' })).toHaveCount(0);
+  await repaired.getByRole('button', { name: 'Replay dead' }).click();
+  await expect(repaired).toContainText('Nothing waiting');
+
+  await page.getByRole('link', { name: 'Deliveries' }).click();
+  await expect(page.locator('tbody .status')).toHaveText(['Delivered', 'Delivered']);
+  await expect(page.locator('.notice')).toHaveCount(0);
+});
+
+test('add an endpoint: a bad URL shows the problem, and the secret can be copied', async ({ signedIn: page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.goto('/#/endpoints');
+  await page.getByRole('button', { name: 'Add endpoint' }).click();
+  const form = page.getByRole('dialog', { name: 'Add endpoint' });
+  await form.getByLabel('URL').fill('http://10.0.0.1/');
+  await form.getByLabel('Event types').fill('order.paid, order.sent');
+  await form.getByLabel('Description').fill('Order service');
+  await form.getByLabel('Requests at the same time').fill('7');
+  await form.getByRole('button', { name: 'Add endpoint' }).click();
+  await expect(form.getByRole('alert')).toHaveText('The URL must not use a private address.');
+
+  // The other fields keep their text.
+  await form.getByLabel('URL').fill(HEALTHY);
+  await form.getByRole('button', { name: 'Add endpoint' }).click();
+  const added = page.getByRole('dialog', { name: 'Endpoint added' });
+  const secret = await added.locator('code').innerText();
+  expect(secret).toMatch(/^whsec_/);
+  await added.getByRole('button', { name: 'Copy' }).click();
+  await expect(added.getByRole('button', { name: 'Copied' })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(secret);
+  await added.getByRole('button', { name: 'Done' }).click();
+
+  await expect(page.getByRole('dialog')).toBeHidden();
+  await expect(row(page, HEALTHY)).toContainText('Order service · order.paid, order.sent · up to 7 at a time');
+  await expect(page.getByText(secret)).toHaveCount(0);
+});
+
+test('a new secret needs a confirmation', async ({ signedIn: page, tenant }) => {
+  await tenant.addEndpoint(HEALTHY);
+  await page.goto('/#/endpoints');
+  let rotations = 0;
+  page.on('request', (r) => { if (r.url().endsWith('/rotate-secret')) rotations++; });
+
+  await page.getByRole('button', { name: 'New secret' }).click();
+  await page.getByRole('dialog', { name: 'Make a new secret?' }).getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.getByRole('dialog')).toBeHidden();
+  expect(rotations).toBe(0);
+
+  await page.getByRole('button', { name: 'New secret' }).click();
+  await page.getByRole('button', { name: 'Make new secret' }).click();
+  await expect(page.getByRole('dialog', { name: 'New secret' }).locator('code')).toHaveText(/^whsec_/);
+  expect(rotations).toBe(1);
+});
+
+test('a disabled endpoint gets no new events until it is enabled', async ({ signedIn: page, tenant }) => {
+  await tenant.addEndpoint(HEALTHY);
+  await page.goto('/#/endpoints');
+  await page.getByRole('button', { name: 'Disable' }).click();
+  await expect(row(page, HEALTHY)).toContainText(/Disabled.*gets no new events/s);
+  await tenant.send('while.disabled');
+
+  await page.getByRole('button', { name: 'Enable' }).click();
+  await expect(row(page, HEALTHY)).toContainText('Healthy');
+  await tenant.send('while.enabled');
+
+  await page.getByRole('link', { name: 'Deliveries' }).click();
+  await expect(row(page, 'while.enabled')).toContainText('Delivered');
+  await expect(row(page, 'while.disabled')).toHaveCount(0);
+});
