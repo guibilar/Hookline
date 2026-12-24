@@ -55,6 +55,10 @@ test('add an endpoint: a bad URL shows the problem, and the secret can be copied
   await added.getByRole('button', { name: 'Copy' }).click();
   await expect(added.getByRole('button', { name: 'Copied' })).toBeVisible();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(secret);
+  // The secret is not shown again, so Escape does not close it.
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await expect(added).toBeVisible();
   await added.getByRole('button', { name: 'Done' }).click();
 
   await expect(page.getByRole('dialog')).toBeHidden();
@@ -115,4 +119,29 @@ test('the error of an API failure goes away when the API answers again', async (
   await expect(page.getByRole('alert')).toHaveText('The API does not answer.');
   await page.unroute('**/v1/endpoints');
   await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('a slow old answer does not replace a newer one', async ({ signedIn: page, tenant }) => {
+  await tenant.addEndpoint(HEALTHY);
+  let loads = 0;
+  let sendOld = () => {};
+  const old = new Promise<void>((resolve) => (sendOld = resolve));
+  await page.route('**/v1/endpoints', async (route) => {
+    const second = ++loads === 2;
+    const response = await route.fetch();
+    if (second) await old;
+    await route.fulfill({ response });
+  });
+  await page.goto('/#/endpoints');
+  await expect.poll(() => loads).toBe(2);
+  await page.getByRole('button', { name: 'Disable' }).click();
+  await expect(row(page, HEALTHY)).toContainText('Disabled');
+  const answer = page.waitForEvent('requestfinished', (r) => r.url().endsWith('/v1/endpoints'));
+  sendOld();
+  await answer;
+  // Less than the time to the next load, which hides the problem.
+  for (let i = 0; i < 10; i++) {
+    await expect(row(page, HEALTHY)).toContainText('Disabled', { timeout: 100 });
+    await page.waitForTimeout(50);
+  }
 });

@@ -1,4 +1,4 @@
-import { BROKEN, expect, row, test } from './fixtures';
+import { BROKEN, HEALTHY, expect, row, test } from './fixtures';
 
 test.use({ viewport: { width: 360, height: 740 } });
 
@@ -23,4 +23,18 @@ test('on a phone, the status and the actions are inside the screen', async ({ si
   await expect(page.getByRole('heading', { name: 'order.refunded' })).toBeVisible();
   await expect(page.locator('section')).toBeVisible();
   expect(await overflow()).toBeLessThanOrEqual(0);
+});
+
+test('long names do not make the page wider than the screen', async ({ signedIn: page, tenant }) => {
+  const type = 'billing.customer_subscription.' + 'payment_method_updated'.repeat(3);
+  await tenant.addEndpoint(HEALTHY + '?' + 'x'.repeat(300), { eventTypes: [type] });
+  const id = await tenant.send(type);
+  for (const width of [360, 800, 881, 1100]) {
+    await page.setViewportSize({ width, height: 740 });
+    for (const path of ['deliveries', 'endpoints', `events/${id}`]) {
+      await page.goto(`/#/${path}`);
+      await expect(page.getByText(type).first()).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth), `${path} at ${width}`).toBeLessThanOrEqual(0);
+    }
+  }
 });

@@ -121,6 +121,28 @@ public class ApiTests
     }
 
     [Fact]
+    public async Task Spaces_around_a_URL_are_removed()
+    {
+        await using var system = await TestSystem.StartAsync();
+        var tenant = await system.CreateTenantAsync();
+        var (id, _) = await tenant.AddEndpointAsync("  http://example.com/a ");
+        Assert.Equal("http://example.com/a", (await tenant.GetAsync("/v1/endpoints"))[0].GetProperty("url").GetString());
+        var changed = await TestTenant.ReadAsync(await tenant.Client.PatchAsJsonAsync($"/v1/endpoints/{id}", new { url = " http://example.com/b" }));
+        Assert.Equal("http://example.com/b", changed.GetProperty("url").GetString());
+    }
+
+    [Fact]
+    public async Task Answers_have_security_headers()
+    {
+        await using var system = await TestSystem.StartAsync();
+        var tenant = await system.CreateTenantAsync();
+        var answer = await tenant.Client.GetAsync("/v1/endpoints");
+        Assert.Contains("frame-ancestors 'none'", answer.Headers.GetValues("Content-Security-Policy").Single());
+        Assert.Equal("nosniff", answer.Headers.GetValues("X-Content-Type-Options").Single());
+        Assert.True(answer.Headers.CacheControl!.NoStore);
+    }
+
+    [Fact]
     public async Task Health_shows_that_the_database_is_missing()
     {
         await using var system = await TestSystem.StartAsync();

@@ -1,8 +1,8 @@
-import { DatePipe } from '@angular/common';
+import { DatePipe, Location } from '@angular/common';
 import { HttpClient } from '@angular/common/http';
 import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
 import { Router, RouterLink } from '@angular/router';
-import { Delivery, Endpoint, STATUS_LABEL, answer, errorText, poll, relative, shortUrl } from './api';
+import { Delivery, Endpoint, STATUS_LABEL, answer, errorText, isInQueue, poll, relative, shortUrl } from './api';
 
 const PAGE = 50;
 
@@ -22,7 +22,7 @@ const PAGE = 50;
     <div class="toolbar">
       <div class="tabs" role="group" aria-label="Status">
         @for (t of tabs(); track t.value) {
-          <a routerLink="/deliveries" [queryParams]="{ status: t.value || null }" queryParamsHandling="merge"
+          <a routerLink="/deliveries" [queryParams]="{ status: t.value || null, before: null }" queryParamsHandling="merge"
             [class.active]="(status() ?? '') === t.value" [attr.aria-current]="(status() ?? '') === t.value || null">
             {{ t.label }}
             @if (t.count) {
@@ -77,9 +77,9 @@ const PAGE = 50;
       </table>
     </div>
 
-    @if (cursors().length || more()) {
+    @if (before() || more()) {
       <div class="pages">
-        <button class="quiet" [disabled]="!cursors().length" (click)="newer()">Newer</button>
+        <button class="quiet" [disabled]="!before()" (click)="newer()">Newer</button>
         <button class="quiet" [disabled]="!more()" (click)="older()">Older</button>
       </div>
     }
@@ -88,16 +88,17 @@ const PAGE = 50;
 export class DeliveriesPage {
   private readonly http = inject(HttpClient);
   private readonly router = inject(Router);
+  private readonly location = inject(Location);
   /** From the URL, so that a filtered list has a link and the Back button works. */
   readonly status = input<string>();
   readonly endpoint = input<string>();
+  /** The last delivery of the page before this one. */
+  readonly before = input<string>();
 
   protected readonly label = STATUS_LABEL;
   protected readonly shortUrl = shortUrl;
   protected readonly relative = relative;
   protected readonly answer = answer;
-  /** The last row of each page before this one. */
-  protected readonly cursors = signal<string[]>([]);
   protected readonly rows = signal<Delivery[]>([]);
   protected readonly more = signal(false);
   protected readonly endpoints = signal<Endpoint[]>([]);
@@ -136,8 +137,8 @@ export class DeliveriesPage {
     effect(() => {
       this.status();
       this.endpoint();
+      this.before();
       untracked(() => {
-        this.cursors.set([]);
         this.error.set('');
         this.load();
       });
@@ -158,17 +159,26 @@ export class DeliveriesPage {
   }
 
   protected chooseEndpoint(id: string) {
-    this.router.navigate(['/deliveries'], { queryParams: { endpoint: id || null }, queryParamsHandling: 'merge' });
+    this.router.navigate(['/deliveries'], { queryParams: { endpoint: id || null, before: null }, queryParamsHandling: 'merge' });
   }
 
   protected older() {
-    this.cursors.update((c) => [...c, this.rows()[this.rows().length - 1].id]);
-    this.load();
+    const pages = this.before() ? [...this.newerPages(), this.before()!] : [];
+    this.openPage(this.rows()[this.rows().length - 1].id, pages);
   }
 
   protected newer() {
-    this.cursors.update((c) => c.slice(0, -1));
-    this.load();
+    const pages = this.newerPages();
+    this.openPage(pages.at(-1) ?? null, pages.slice(0, -1));
+  }
+
+  /** The API goes only to older rows, so the history entry keeps the start of each newer page except the first. */
+  private newerPages(): string[] {
+    return (this.location.getState() as { pages?: string[] } | null)?.pages ?? [];
+  }
+
+  private openPage(before: string | null, pages: string[]) {
+    this.router.navigate(['/deliveries'], { queryParams: { before }, queryParamsHandling: 'merge', state: { pages } });
   }
 
   protected replay(d: Delivery) {
@@ -177,7 +187,7 @@ export class DeliveriesPage {
         this.error.set('');
         this.load();
       },
-      error: (e) => this.error.set(errorText(e)),
+      error: (e) => (isInQueue(e) ? this.load() : this.error.set(errorText(e))),
     });
   }
 
@@ -188,10 +198,10 @@ export class DeliveriesPage {
     const params: Record<string, string | number> = { limit: PAGE + 1 };
     if (this.status()) params['status'] = this.status()!;
     if (this.endpoint()) params['endpointId'] = this.endpoint()!;
-    const before = this.cursors().at(-1);
-    if (before) params['before'] = before;
+    if (this.before()) params['before'] = this.before()!;
     this.http.get<Endpoint[]>('/v1/endpoints').subscribe({
       next: (e) => {
+        if (request !== this.request) return;
         this.endpoints.set(e);
         this.endpointsLoaded.set(true);
       },

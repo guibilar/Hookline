@@ -52,3 +52,16 @@ test('Back on a direct link stays in the dashboard', async ({ signedIn: page, te
   await page.getByRole('button', { name: 'Back' }).click();
   await expect(page.getByRole('heading', { name: 'Deliveries' })).toBeVisible();
 });
+
+test('another event in the URL replaces the first one', async ({ signedIn: page, tenant }) => {
+  const first = await tenant.send('first.event');
+  const second = await tenant.send('second.event');
+  await page.goto(`/#/events/${first}`);
+  await expect(page.getByRole('heading', { name: 'first.event' })).toBeVisible();
+  await page.goto(`/#/events/${second}`);
+  // Less than the 3 seconds to the next load.
+  await expect(page.getByRole('heading', { name: 'second.event' })).toBeVisible({ timeout: 1500 });
+  await page.goto('/#/events/00000000-0000-0000-0000-000000000000');
+  await expect(page.getByRole('alert')).toHaveText('This event does not exist.');
+  await expect(page.getByRole('heading', { name: 'second.event' })).toHaveCount(0);
+});

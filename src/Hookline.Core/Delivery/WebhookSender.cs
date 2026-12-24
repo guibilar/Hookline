@@ -77,8 +77,12 @@ public sealed class WebhookSender : IDisposable
         await using var stream = await response.Content.ReadAsStreamAsync(ct);
         var buffer = new byte[MaxResponseBytes];
         var length = await stream.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream: false, ct);
+        if (length == 0) return null;
+        // The limit can cut a character in two. Without a flush, the decoder leaves the first part of it out.
+        var text = new char[length];
+        var count = Encoding.UTF8.GetDecoder().GetChars(buffer, 0, length, text, 0, flush: length < buffer.Length);
         // PostgreSQL text cannot contain the character 0.
-        return length == 0 ? null : Encoding.UTF8.GetString(buffer, 0, length).Replace("\0", "");
+        return new string(text, 0, count).Replace("\0", "");
     }
 
     private static T? Find<T>(Exception? e) where T : Exception

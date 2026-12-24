@@ -82,6 +82,9 @@ export function errorText(e: unknown): string {
   return 'The request failed.';
 }
 
+/** A second click on "Replay" gets the answer 409: the delivery is in the queue already, and that is the goal. */
+export const isInQueue = (e: unknown) => e instanceof HttpErrorResponse && e.status === 409;
+
 /** Runs the function now and every 3 seconds, until the component is destroyed. */
 export function poll(load: () => void) {
   const timer = setInterval(() => document.hidden || load(), 3000);

@@ -74,7 +74,19 @@ test('more than one page of deliveries', async ({ signedIn: page, tenant }) => {
   await expect(row(page, 'first.event')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Older' })).toBeDisabled();
 
+  // Back from an event returns to the same page of the list.
+  await page.getByRole('link', { name: 'first.event' }).click();
+  await page.getByRole('button', { name: 'Back' }).click();
+  await expect(page.locator('tbody .status')).toHaveCount(1);
+
   await page.getByRole('button', { name: 'Newer' }).click();
+  await expect(page.locator('tbody .status')).toHaveCount(50);
+  await expect(page.getByRole('button', { name: 'Newer' })).toBeDisabled();
+
+  // A filter starts at the first page.
+  await page.getByRole('button', { name: 'Older' }).click();
+  await expect(page.locator('tbody .status')).toHaveCount(1);
+  await page.getByRole('link', { name: 'Delivered' }).click();
   await expect(page.locator('tbody .status')).toHaveCount(50);
 });
 
@@ -113,4 +125,31 @@ test('the error of a replay stays on the page', async ({ signedIn: page, tenant 
   // Two loads later, the error is still there.
   for (let i = 0; i < 2; i++) await page.waitForResponse('**/v1/deliveries?**');
   await expect(page.getByRole('alert')).toBeVisible();
+});
+
+test('Newer goes back one page at a time', async ({ signedIn: page, tenant }) => {
+  await tenant.addEndpoint(HEALTHY);
+  for (const type of ['page.three', 'page.two', 'page.one']) for (let i = 0; i < 50; i++) await tenant.send(type);
+  await page.goto('/#/deliveries');
+  const first = page.locator('tbody tr').first();
+  for (const [button, type] of [['', 'page.one'], ['Older', 'page.two'], ['Older', 'page.three'], ['Newer', 'page.two'], ['Newer', 'page.one']]) {
+    if (button) await page.getByRole('button', { name: button }).click();
+    await expect(first).toContainText(type);
+  }
+});
+
+test('a double click on Replay shows no error', async ({ signedIn: page, tenant }) => {
+  await tenant.addEndpoint(BROKEN);
+  await tenant.send('order.refunded');
+  const answers: number[] = [];
+  page.on('response', (r) => r.url().endsWith('/replay') && answers.push(r.status()));
+  await page.route('**/replay', async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await route.continue();
+  });
+  await page.goto('/#/deliveries');
+  await page.getByRole('button', { name: 'Replay' }).dblclick();
+  await expect.poll(() => answers.sort()).toEqual([202, 409]);
+  await expect(row(page, 'order.refunded')).toContainText('Waiting');
+  await expect(page.getByRole('alert')).toHaveCount(0);
 });

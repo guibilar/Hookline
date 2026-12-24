@@ -40,8 +40,25 @@ public sealed partial class Program
 
         app.UseExceptionHandler();
         app.UseStatusCodePages();
+        app.Use((http, next) =>
+        {
+            var headers = http.Response.Headers;
+            headers.XContentTypeOptions = "nosniff";
+            headers["Referrer-Policy"] = "no-referrer";
+            // Angular adds the styles of its components to the page, so inline styles are necessary.
+            headers.ContentSecurityPolicy = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                + "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+            // Some answers contain a secret.
+            if (http.Request.Path.StartsWithSegments("/v1") || http.Request.Path.StartsWithSegments("/admin")) headers.CacheControl = "no-store";
+            return next(http);
+        });
         app.UseDefaultFiles();
-        app.UseStaticFiles();
+        app.UseStaticFiles(new StaticFileOptions
+        {
+            // The names of the scripts and styles change with each build. The page has these names, so it must be new.
+            OnPrepareResponse = file => file.Context.Response.Headers.CacheControl =
+                file.File.Name.EndsWith(".js") || file.File.Name.EndsWith(".css") ? "public, max-age=31536000, immutable" : "no-cache",
+        });
         app.MapOpenApi();
         app.MapGet("/health", async (NpgsqlDataSource db) =>
         {
@@ -115,13 +132,17 @@ public sealed partial class Program
         api.MapPost("/endpoints", async (EndpointInput input, HttpContext http, Store store, AddressGuard guard, IOptions<HooklineOptions> o) =>
         {
             if (input.Url is null) return Problem("url", "The URL is required.");
+            input = input with { Url = input.Url.Trim() };
             if (Check(input, guard) is { } problem) return problem;
             var created = await store.CreateEndpointAsync(Tenant(http), input, o.Value.DefaultMaxConcurrency);
             return Results.Created($"/v1/endpoints/{created.Endpoint.Id}", created);
         });
 
         api.MapPatch("/endpoints/{id:guid}", async (Guid id, EndpointInput input, HttpContext http, Store store, AddressGuard guard) =>
-            Check(input, guard) ?? (await store.UpdateEndpointAsync(Tenant(http), id, input) is { } e ? Results.Ok(e) : Results.NotFound()));
+        {
+            input = input with { Url = input.Url?.Trim() };
+            return Check(input, guard) ?? (await store.UpdateEndpointAsync(Tenant(http), id, input) is { } e ? Results.Ok(e) : Results.NotFound());
+        });
 
         api.MapPost("/endpoints/{id:guid}/rotate-secret", async (Guid id, RotateInput? input, HttpContext http, Store store) =>
         {

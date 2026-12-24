@@ -64,7 +64,7 @@ type Dialog =
       }
     </ul>
 
-    <dialog #box (close)="dialog.set(null)" aria-labelledby="dialog-title">
+    <dialog #box (close)="dialog.set(null)" (cancel)="keepSecret($event)" [attr.closedby]="secret() ? 'none' : null" aria-labelledby="dialog-title">
       @switch (dialog()?.kind) {
         @case ('edit') {
           <form (submit)="save($event, url.value, types.value, description.value, limit.value)">
@@ -135,6 +135,8 @@ export class EndpointsPage {
     return types.includes('*') ? '' : types.join(', ');
   });
 
+  private request = 0;
+
   constructor() {
     this.load();
     poll(() => this.load());
@@ -152,6 +154,11 @@ export class EndpointsPage {
     this.dialogError.set('');
     this.dialog.set(dialog);
     if (!this.box().nativeElement.open) this.box().nativeElement.showModal();
+  }
+
+  /** The secret is not shown again, so only "Done" closes it. Browsers without "closedby" use this event for Escape. */
+  protected keepSecret(event: Event) {
+    if (this.secret()) event.preventDefault();
   }
 
   protected save(event: Event, url: string, types: string, description: string, limit: string) {
@@ -211,13 +218,16 @@ export class EndpointsPage {
   }
 
   private load() {
+    // An old answer must not replace a newer one.
+    const request = ++this.request;
     this.http.get<Endpoint[]>('/v1/endpoints').subscribe({
       next: (rows) => {
+        if (request !== this.request) return;
         this.rows.set(rows);
         this.loaded.set(true);
         this.loadError.set('');
       },
-      error: (e) => this.loadError.set(errorText(e)),
+      error: (e) => request === this.request && this.loadError.set(errorText(e)),
     });
   }
 }

@@ -36,6 +36,8 @@ export class App {
 
   protected signIn(event: Event, key: string) {
     event.preventDefault();
-    this.session.signIn(key.trim());
+    // A header cannot contain other characters, so no request can show that such a key is wrong.
+    if (/^[!-~]+$/.test(key.trim())) this.session.signIn(key.trim());
+    else this.session.reject();
   }
 }

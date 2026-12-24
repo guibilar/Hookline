@@ -32,7 +32,9 @@ A check when the endpoint is saved is not enough, because the DNS answer can cha
 ### The circuit breaker is in the database
 All workers share it. After 5 failures in a row the endpoint gets no requests for 30 seconds. Then one request tests it. Deliveries that wait for an open circuit do not use up their attempts.
 
-The answers 400, 413 and 422 do not count. They mean that the endpoint works but does not accept this event, and the retries of one bad event must not pause the endpoint for the good ones.
+The answers 400, 413 and 422 do not count. They mean that the endpoint works but does not accept this event, and the retries of one bad event must not pause the endpoint for the good ones. As the answer to the test request, they close the circuit.
+
+A result counts only if the endpoint still has the URL that got the request. Without this rule, open requests to a wrong URL pause the corrected one.
 
 ## Known limits
 

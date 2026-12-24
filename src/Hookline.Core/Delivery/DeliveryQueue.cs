@@ -18,7 +18,7 @@ public sealed class ClaimedDelivery
     public string Type { get; init; } = "";
     public string? TraceParent { get; init; }
     public string Url { get; set; } = "";
-    /// <summary>Empty if a secret cannot be decrypted. Such a delivery fails, because nobody can sign it.</summary>
+    /// <summary>Empty if no secret can be decrypted. Such a delivery fails, because nobody can sign it.</summary>
     public IReadOnlyList<string> Secrets { get; set; } = [];
 }
 
@@ -127,11 +127,19 @@ public sealed class DeliveryQueue(NpgsqlDataSource db, SecretProtector protector
         return claimed;
     }
 
-    /// <summary>One damaged secret must not stop the deliveries of the other endpoints in the batch.</summary>
+    /// <summary>
+    /// The secrets that can be decrypted. A damaged one must not stop the other endpoints in the batch, and not the new
+    /// secret that replaces it.
+    /// </summary>
     private string[] Decrypt(Guid endpointId, IEnumerable<SecretRow> secrets)
     {
-        try { return secrets.Select(s => protector.Unprotect(endpointId, s.Ciphertext)).ToArray(); }
-        catch (Exception) { return []; }
+        var plain = new List<string>();
+        foreach (var secret in secrets)
+        {
+            try { plain.Add(protector.Unprotect(endpointId, secret.Ciphertext)); }
+            catch (Exception) { }
+        }
+        return [.. plain];
     }
 
     /// <summary>
@@ -149,19 +157,26 @@ public sealed class DeliveryQueue(NpgsqlDataSource db, SecretProtector protector
         // First the circuit, then the delivery: the delivery keeps its place at the endpoint until the circuit is up to
         // date, so no claim can come between the two. The answer of the endpoint counts also if the lease is lost.
         // Two transactions, so that a crash between them costs only one count of the circuit.
-        if (!result.RejectsEvent) await connection.ExecuteAsync(new CommandDefinition(result.Success
+        // The result counts only for the URL that got the request: after a new URL, the old one can still fail.
+        await connection.ExecuteAsync(new CommandDefinition(result.RejectsEvent
+            // The answer to the test request of a paused endpoint shows that the endpoint works again.
             ? """
               update endpoints set consecutive_failures = 0, circuit_open_until = null
-              where id = @EndpointId and (consecutive_failures > 0 or circuit_open_until is not null)
+              where id = @EndpointId and url = @Url and circuit_open_until <= now()
+              """
+            : result.Success
+            ? """
+              update endpoints set consecutive_failures = 0, circuit_open_until = null
+              where id = @EndpointId and url = @Url and (consecutive_failures > 0 or circuit_open_until is not null)
               """
             : """
               update endpoints
               set consecutive_failures = consecutive_failures + 1,
                   circuit_open_until = case when consecutive_failures + 1 >= @threshold
                                             then now() + make_interval(secs => @cooldown) end
-              where id = @EndpointId
+              where id = @EndpointId and url = @Url
               """,
-            new { delivery.EndpointId, threshold = o.CircuitThreshold, cooldown = o.CircuitCooldown.TotalSeconds },
+            new { delivery.EndpointId, delivery.Url, threshold = o.CircuitThreshold, cooldown = o.CircuitCooldown.TotalSeconds },
             cancellationToken: ct));
 
         var saved = await connection.ExecuteAsync(new CommandDefinition("""
@@ -184,12 +199,16 @@ public sealed class DeliveryQueue(NpgsqlDataSource db, SecretProtector protector
         return saved == 0 ? null : status;
     }
 
+    /// <summary>
+    /// The age is only for work that a worker can take now. Work of a disabled or paused endpoint waits by design.
+    /// </summary>
     public async Task<(long Pending, double OldestDueSeconds)> MeasureAsync(CancellationToken ct)
     {
         await using var connection = await db.OpenConnectionAsync(ct);
         return await connection.QuerySingleAsync<(long, double)>(new CommandDefinition("""
-            select count(*), coalesce(extract(epoch from now() - min(next_attempt_at) filter (where next_attempt_at <= now())), 0)::float8
-            from deliveries where status = 'pending'
+            select count(*), coalesce(extract(epoch from now() - min(d.next_attempt_at) filter (
+                where d.next_attempt_at <= now() and e.enabled and (e.circuit_open_until is null or e.circuit_open_until <= now()))), 0)::float8
+            from deliveries d join endpoints e on e.id = d.endpoint_id where d.status = 'pending'
             """, cancellationToken: ct));
     }
 

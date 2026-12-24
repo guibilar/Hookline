@@ -6,6 +6,7 @@ using Dapper;
 using Hookline.Core;
 using Hookline.Core.Delivery;
 using Hookline.Core.Security;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Hookline.Tests;
@@ -233,6 +234,48 @@ public class DeliveryTests
         await tenant.DeliveryAsync(second);
     }
 
+    [Fact]
+    public async Task The_queue_age_is_only_for_work_that_a_worker_can_take()
+    {
+        await using var system = await TestSystem.StartAsync();
+        var tenant = await system.CreateTenantAsync();
+        await tenant.AddEndpointAsync("http://example.com/");
+        await tenant.SendEventAsync();
+        using var host = Hookline.Worker.WorkerProgram.Build([], b =>
+            Microsoft.Extensions.Configuration.MemoryConfigurationBuilderExtensions.AddInMemoryCollection(b.Configuration, system.Settings));
+        var queue = host.Services.GetRequiredService<DeliveryQueue>();
+        await using var db = await system.Db.OpenConnectionAsync();
+        async Task<bool> IsOldAsync(string endpoint)
+        {
+            await db.ExecuteAsync("update deliveries set next_attempt_at = now() - interval '1 hour'; update endpoints set " + endpoint);
+            var (pending, oldest) = await queue.MeasureAsync(default);
+            Assert.Equal(1, pending);
+            return oldest > 3000;
+        }
+
+        Assert.True(await IsOldAsync("enabled = true"));
+        Assert.False(await IsOldAsync("enabled = false"));
+        Assert.False(await IsOldAsync("enabled = true, circuit_open_until = now() + interval '1 minute'"));
+        Assert.True(await IsOldAsync("circuit_open_until = now() - interval '1 minute'"));
+    }
+
+    [Fact]
+    public async Task A_long_answer_is_cut_between_two_characters()
+    {
+        await using var system = await TestSystem.StartAsync();
+        await using var receiver = await TestReceiver.StartAsync();
+        receiver.Handler = (_, http) => http.Response.WriteAsync("xx" + new string('€', 1000));
+        var tenant = await system.CreateTenantAsync();
+        await tenant.AddEndpointAsync(receiver.Url);
+        await system.StartWorkerAsync();
+
+        var id = await tenant.SendEventAsync();
+        await tenant.WaitForStatusAsync(id, "succeeded");
+        var body = (await tenant.GetAsync($"/v1/events/{id}")).GetProperty("attempts")[0].GetProperty("responseBody").GetString();
+        // 2 + 340 * 3 = 1022 of the 1024 bytes.
+        Assert.Equal("xx" + new string('€', 340), body);
+    }
+
     private sealed class FixedResolver(IPAddress address) : IHostResolver
     {
         public Task<IPAddress[]> ResolveAsync(string host, CancellationToken ct) => Task.FromResult(new[] { address });
@@ -322,6 +365,14 @@ public class IsolationTests
         Assert.Equal("secret_unreadable", (await first.WaitForStatusAsync(bad, "dead")).GetProperty("lastError").GetString());
         // Without a signature, nothing goes out.
         Assert.Equal(good.ToString(), Assert.Single(receiver.Requests).Id);
+
+        // A new secret repairs the endpoint, also while the damaged one is still in its overlap time.
+        var secret = (await TestTenant.ReadAsync(await first.Client.PostAsJsonAsync($"/v1/endpoints/{broken}/rotate-secret", new { })))
+            .GetProperty("secret").GetString()!;
+        var next = await first.SendEventAsync();
+        await first.WaitForStatusAsync(next, "succeeded");
+        var r = receiver.Requests.Single(r => r.Id == next.ToString());
+        Assert.True(WebhookSignature.Verify(secret, r.Id, r.Timestamp, r.Signature, r.Body, DateTimeOffset.UtcNow));
     }
 
     [Theory]
@@ -339,6 +390,44 @@ public class IsolationTests
 
         await tenant.WaitForStatusAsync(await tenant.SendEventAsync(), "dead");
         Assert.Equal(circuit, (await tenant.GetAsync("/v1/endpoints"))[0].GetProperty("circuit").GetString());
+    }
+
+    [Fact]
+    public async Task A_failure_of_the_old_URL_does_not_pause_the_new_one()
+    {
+        await using var system = await TestSystem.StartAsync(("CircuitThreshold", "3"), ("CircuitCooldown", "00:01:00"), ("RequestTimeout", "00:00:05"), ("Lease", "00:00:10"));
+        await using var old = await TestReceiver.StartAsync();
+        await using var corrected = await TestReceiver.StartAsync();
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        old.Handler = async (_, http) => { await answer.Task; http.Response.StatusCode = 500; };
+        var tenant = await system.CreateTenantAsync();
+        var (endpoint, _) = await tenant.AddEndpointAsync(old.Url);
+        var ids = new List<Guid>();
+        for (var i = 0; i < 5; i++) ids.Add(await tenant.SendEventAsync());
+        await system.StartWorkerAsync();
+        await Wait.ForAsync(() => old.Requests.Count == 5, () => "The old URL got no requests.");
+
+        await TestTenant.ReadAsync(await tenant.Client.PatchAsJsonAsync($"/v1/endpoints/{endpoint}", new { url = corrected.Url }));
+        answer.SetResult();
+        foreach (var id in ids) await tenant.WaitForStatusAsync(id, "succeeded");
+        Assert.Equal(5, corrected.Requests.Count);
+    }
+
+    [Fact]
+    public async Task A_paused_endpoint_that_rejects_the_test_event_works_again()
+    {
+        await using var system = await TestSystem.StartAsync(("CircuitThreshold", "2"), ("CircuitCooldown", "00:00:01"), ("MaxAttempts", "2"));
+        await using var receiver = await TestReceiver.StartAsync(500);
+        var tenant = await system.CreateTenantAsync();
+        await tenant.AddEndpointAsync(receiver.Url);
+        await system.StartWorkerAsync();
+        await tenant.WaitForStatusAsync(await tenant.SendEventAsync(), "dead");
+        Assert.Equal("open", (await tenant.GetAsync("/v1/endpoints"))[0].GetProperty("circuit").GetString());
+
+        receiver.Handler = (_, http) => { http.Response.StatusCode = 422; return Task.CompletedTask; };
+        await tenant.WaitForStatusAsync(await tenant.SendEventAsync(), "dead");
+        var endpoint = (await tenant.GetAsync("/v1/endpoints"))[0];
+        Assert.Equal(("closed", 0), (endpoint.GetProperty("circuit").GetString(), endpoint.GetProperty("consecutiveFailures").GetInt32()));
     }
 
     [Fact]

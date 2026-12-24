@@ -1,8 +1,8 @@
 import { DatePipe, Location } from '@angular/common';
 import { HttpClient } from '@angular/common/http';
-import { Component, OnInit, computed, inject, input, signal } from '@angular/core';
+import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
 import { Router } from '@angular/router';
-import { Attempt, EventDetail, STATUS_LABEL, answer, errorText, poll, relative, shortUrl } from './api';
+import { Attempt, EventDetail, STATUS_LABEL, answer, errorText, isInQueue, poll, relative, shortUrl } from './api';
 import { Copy } from './copy';
 import { formatJson } from './json';
 
@@ -68,7 +68,7 @@ import { formatJson } from './json';
     }
   `,
 })
-export class EventPage implements OnInit {
+export class EventPage {
   private readonly http = inject(HttpClient);
   private readonly router = inject(Router);
   private readonly location = inject(Location);
@@ -90,12 +90,20 @@ export class EventPage implements OnInit {
   });
   protected readonly body = computed(() => formatJson(this.detail()?.body ?? ''));
 
-  constructor() {
-    poll(() => this.load());
-  }
+  private request = 0;
 
-  ngOnInit() {
-    this.load();
+  constructor() {
+    // The router keeps this component when only the id in the URL changes.
+    effect(() => {
+      this.id();
+      untracked(() => {
+        this.detail.set(null);
+        this.error.set('');
+        this.loadError.set('');
+        this.load();
+      });
+    });
+    poll(() => this.load());
   }
 
   /** A direct link has no earlier page of the dashboard, and the history leads out of it. */
@@ -122,17 +130,20 @@ export class EventPage implements OnInit {
         this.error.set('');
         this.load();
       },
-      error: (e) => this.error.set(errorText(e)),
+      error: (e) => (isInQueue(e) ? this.load() : this.error.set(errorText(e))),
     });
   }
 
   private load() {
+    // An old answer must not replace a newer one.
+    const request = ++this.request;
     this.http.get<EventDetail>(`/v1/events/${this.id()}`).subscribe({
       next: (e) => {
+        if (request !== this.request) return;
         this.detail.set(e);
         this.loadError.set('');
       },
-      error: (e) => this.loadError.set(e.status === 404 ? 'This event does not exist.' : errorText(e)),
+      error: (e) => request === this.request && this.loadError.set(e.status === 404 ? 'This event does not exist.' : errorText(e)),
     });
   }
 }
