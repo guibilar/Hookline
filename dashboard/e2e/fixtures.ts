@@ -22,8 +22,16 @@ export class Tenant {
     return (await this.post<{ endpoint: { id: string } }>('/v1/endpoints', { url, ...options })).endpoint.id;
   }
 
-  async send(type: string, payload: object = {}): Promise<string> {
+  async send(type: string, payload: unknown = {}): Promise<string> {
     return (await this.post<{ id: string }>('/v1/events', { type, payload })).id;
+  }
+
+  /** The text goes out as it is. JSON.stringify changes large numbers. */
+  async sendText(body: string): Promise<string> {
+    const headers = { Authorization: `Bearer ${this.key}`, 'Content-Type': 'application/json' };
+    const response = await this.request.post('/v1/events', { data: Buffer.from(body), headers });
+    expect(response.status()).toBe(202);
+    return (await response.json()).id;
   }
 
   /** An endpoint that failed three times: one delivery is dead, one waits, and the endpoint is paused. */

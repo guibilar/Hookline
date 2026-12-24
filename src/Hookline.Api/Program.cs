@@ -1,8 +1,10 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Text.Unicode;
 using Hookline.Core;
 using Hookline.Core.Data;
 using Hookline.Core.Security;
@@ -43,9 +45,16 @@ public sealed partial class Program
         app.MapOpenApi();
         app.MapGet("/health", async (NpgsqlDataSource db) =>
         {
-            await using var command = db.CreateCommand("select 1");
-            await command.ExecuteScalarAsync();
-            return Results.Ok(new { status = "ok" });
+            try
+            {
+                await using var command = db.CreateCommand("select 1");
+                await command.ExecuteScalarAsync();
+                return Results.Ok(new { status = "ok" });
+            }
+            catch (NpgsqlException)
+            {
+                return Results.Problem("The database does not answer.", statusCode: 503);
+            }
         });
         MapAdmin(app);
         MapV1(app);
@@ -60,8 +69,8 @@ public sealed partial class Program
             if (expected.Length == 0 || !CryptographicOperations.FixedTimeEquals(
                     SHA256.HashData(Encoding.UTF8.GetBytes(actual)), SHA256.HashData(Encoding.UTF8.GetBytes(expected))))
                 return Results.Unauthorized();
-            return string.IsNullOrWhiteSpace(input.Name)
-                ? Problem("name", "The name is required.")
+            return string.IsNullOrWhiteSpace(input.Name) || !IsText(input.Name, 200)
+                ? Problem("name", "Use 1 to 200 characters, without control characters.")
                 : Results.Created((string?)null, await store.CreateTenantAsync(input.Name.Trim()));
         });
 
@@ -84,6 +93,8 @@ public sealed partial class Program
             if (input.Type is null || !EventType().IsMatch(input.Type))
                 return Problem("type", "Use 1 to 100 letters, digits, dots, hyphens or underscores.");
             if (input.Payload.ValueKind == JsonValueKind.Undefined) return Problem("payload", "The payload is required.");
+            // The JSON reader accepts bytes in a string that are not UTF-8, but the receivers cannot read them.
+            if (!Utf8.IsValid(JsonMarshal.GetRawUtf8Value(input.Payload))) return Problem("payload", "The payload must be UTF-8.");
             var key = http.Request.Headers["Idempotency-Key"].ToString();
             if (key.Length > 200) return Problem("Idempotency-Key", "The key can have 200 characters at most.");
 
@@ -144,8 +155,14 @@ public sealed partial class Program
         });
     }
 
+    // PostgreSQL text cannot contain the character 0, and no other control character has a use in these fields.
+    private static bool IsText(string value, int length) => value.Length <= length && !value.Any(char.IsControl);
+
     private static IResult? Check(EndpointInput input, AddressGuard guard)
     {
+        if (input.Url is not null && !IsText(input.Url, 2000)) return Problem("url", "Use 2000 characters at most, without control characters.");
+        if (input.Description is not null && !IsText(input.Description, 200))
+            return Problem("description", "Use 200 characters at most, without control characters.");
         if (input.Url is not null && guard.CheckUrl(input.Url) is { } problem) return Problem("url", problem);
         if (input.MaxConcurrency is < 1 or > 1000) return Problem("maxConcurrency", "Use 1 to 1000.");
         if (input.EventTypes is { } types && (types.Length is 0 or > 100 || types.Any(t => t is null || (t != "*" && !EventType().IsMatch(t)))))

@@ -43,7 +43,7 @@ public static class TestServer
         var builder = new NpgsqlConnectionStringBuilder(connectionString);
         var name = builder.Database;
         await using var c = new NpgsqlConnection(await Server.Value);
-        await c.ExecuteAsync($"drop database {name} with (force)");
+        await c.ExecuteAsync($"drop database if exists {name} with (force)");
     }
 }
 

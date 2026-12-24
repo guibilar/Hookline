@@ -188,7 +188,8 @@ public sealed class Store(NpgsqlDataSource db, SecretProtector protector)
         return (await ListEndpointsAsync(tenantId, id)).Single();
     }
 
-    /// <summary>Adds a new secret. The last one stays valid for <paramref name="overlap"/>; older ones stop now.</summary>
+    /// <summary>Adds a new secret. The others stay valid for <paramref name="overlap"/> at most, so a second
+    /// rotation does not stop a secret that a receiver still uses. Five can be valid at the same time.</summary>
     public async Task<string?> RotateSecretAsync(Guid tenantId, Guid endpointId, TimeSpan overlap)
     {
         await using var c = await db.OpenConnectionAsync();
@@ -198,8 +199,10 @@ public sealed class Store(NpgsqlDataSource db, SecretProtector protector)
             "select id from endpoints where id = @endpointId and tenant_id = @tenantId for no key update", new { endpointId, tenantId }, tx);
         if (found is null) return null;
         await c.ExecuteAsync("""
-            delete from endpoint_secrets where endpoint_id = @endpointId and expires_at is not null;
-            update endpoint_secrets set expires_at = now() + make_interval(secs => @overlap) where endpoint_id = @endpointId;
+            update endpoint_secrets set expires_at = least(expires_at, now() + make_interval(secs => @overlap)) where endpoint_id = @endpointId;
+            delete from endpoint_secrets where endpoint_id = @endpointId
+              and (expires_at <= now() or id not in (select id from endpoint_secrets where endpoint_id = @endpointId
+                                                     order by created_at desc, id desc limit 4));
             """, new { endpointId, overlap = overlap.TotalSeconds }, tx);
         var secret = WebhookSignature.NewSecret();
         await AddSecretAsync(c, tx, endpointId, secret);

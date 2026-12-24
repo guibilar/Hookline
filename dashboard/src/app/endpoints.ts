@@ -1,6 +1,7 @@
 import { HttpClient } from '@angular/common/http';
 import { Component, ElementRef, computed, inject, signal, viewChild } from '@angular/core';
 import { RouterLink } from '@angular/router';
+import { finalize } from 'rxjs';
 import { Endpoint, errorText, poll, relative, shortUrl } from './api';
 import { Copy } from './copy';
 
@@ -16,8 +17,8 @@ type Dialog =
       <h1>Endpoints</h1>
       <button (click)="open({ kind: 'edit', endpoint: null })">Add endpoint</button>
     </div>
-    @if (error()) {
-      <p class="error" role="alert">{{ error() }}</p>
+    @if (error() || loadError(); as text) {
+      <p class="error" role="alert">{{ text }}</p>
     }
 
     <ul class="card endpoints">
@@ -80,7 +81,7 @@ type Dialog =
             }
             <div class="buttons">
               <button type="button" class="quiet" (click)="box.close()">Cancel</button>
-              <button>{{ target() ? 'Save changes' : 'Add endpoint' }}</button>
+              <button [disabled]="busy()">{{ target() ? 'Save changes' : 'Add endpoint' }}</button>
             </div>
           </form>
         }
@@ -92,7 +93,7 @@ type Dialog =
           }
           <div class="buttons">
             <button class="quiet" (click)="box.close()">Cancel</button>
-            <button (click)="rotate()">Make new secret</button>
+            <button [disabled]="busy()" (click)="rotate()">Make new secret</button>
           </div>
         }
         @case ('secret') {
@@ -113,7 +114,12 @@ export class EndpointsPage {
   protected readonly shortUrl = shortUrl;
   protected readonly rows = signal<Endpoint[]>([]);
   protected readonly loaded = signal(false);
+  /** The problem of the last action. It stays until an action succeeds. */
   protected readonly error = signal('');
+  /** The problem of the last load. The next good load removes it. */
+  protected readonly loadError = signal('');
+  /** A request of the dialog is open. A second click must not send it again. */
+  protected readonly busy = signal(false);
   protected readonly dialogError = signal('');
   protected readonly dialog = signal<Dialog | null>(null);
   protected readonly target = computed(() => {
@@ -150,11 +156,13 @@ export class EndpointsPage {
 
   protected save(event: Event, url: string, types: string, description: string, limit: string) {
     event.preventDefault();
+    if (this.busy()) return;
     const list = types.split(',').map((t) => t.trim()).filter(Boolean);
     const body = { url, description, eventTypes: list.length ? list : ['*'], maxConcurrency: Number(limit) };
     const target = this.target();
+    this.busy.set(true);
     if (target) {
-      this.http.patch(`/v1/endpoints/${target.id}`, body).subscribe({
+      this.http.patch(`/v1/endpoints/${target.id}`, body).pipe(finalize(() => this.busy.set(false))).subscribe({
         next: () => {
           this.box().nativeElement.close();
           this.load();
@@ -163,7 +171,7 @@ export class EndpointsPage {
       });
       return;
     }
-    this.http.post<{ secret: string }>('/v1/endpoints', body).subscribe({
+    this.http.post<{ secret: string }>('/v1/endpoints', body).pipe(finalize(() => this.busy.set(false))).subscribe({
       next: (r) => {
         this.open({ kind: 'secret', url, value: r.secret, rotated: false });
         this.load();
@@ -173,8 +181,10 @@ export class EndpointsPage {
   }
 
   protected rotate() {
+    if (this.busy()) return;
+    this.busy.set(true);
     const target = this.target()!;
-    this.http.post<{ secret: string }>(`/v1/endpoints/${target.id}/rotate-secret`, {}).subscribe({
+    this.http.post<{ secret: string }>(`/v1/endpoints/${target.id}/rotate-secret`, {}).pipe(finalize(() => this.busy.set(false))).subscribe({
       next: (r) => this.open({ kind: 'secret', url: target.url, value: r.secret, rotated: true }),
       error: (e) => this.dialogError.set(errorText(e)),
     });
@@ -205,8 +215,9 @@ export class EndpointsPage {
       next: (rows) => {
         this.rows.set(rows);
         this.loaded.set(true);
+        this.loadError.set('');
       },
-      error: (e) => this.error.set(errorText(e)),
+      error: (e) => this.loadError.set(errorText(e)),
     });
   }
 }

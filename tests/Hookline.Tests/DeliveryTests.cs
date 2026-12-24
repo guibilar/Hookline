@@ -103,9 +103,12 @@ public class DeliveryTests
 
         var second = await RotateAndSendAsync(1);
         Assert.True(Valid(old, second.Request) && Valid(second.Secret, second.Request));
-        var third = await RotateAndSendAsync(0);
-        Assert.True(Valid(third.Secret, third.Request));
-        Assert.False(Valid(old, third.Request) || Valid(second.Secret, third.Request));
+        // A second rotation in the overlap time does not stop the first secret.
+        var third = await RotateAndSendAsync(1);
+        Assert.True(Valid(old, third.Request) && Valid(second.Secret, third.Request) && Valid(third.Secret, third.Request));
+        var last = await RotateAndSendAsync(0);
+        Assert.True(Valid(last.Secret, last.Request));
+        Assert.False(Valid(old, last.Request) || Valid(second.Secret, last.Request) || Valid(third.Secret, last.Request));
     }
 
     [Fact]
@@ -152,11 +155,11 @@ public class DeliveryTests
             Microsoft.Extensions.Configuration.MemoryConfigurationBuilderExtensions.AddInMemoryCollection(b.Configuration, system.Settings));
         var queue = host.Services.GetRequiredService<DeliveryQueue>();
 
-        var slow = Assert.Single(await queue.ClaimAsync(10, default));
-        Assert.Empty(await queue.ClaimAsync(10, default));
+        var slow = Assert.Single(await queue.ClaimAsync(10, new Dictionary<Guid, int>(), default));
+        Assert.Empty(await queue.ClaimAsync(10, new Dictionary<Guid, int>(), default));
         await using (var db = await system.Db.OpenConnectionAsync())
             await db.ExecuteAsync("update deliveries set next_attempt_at = now() - interval '1 second'");
-        var next = Assert.Single(await queue.ClaimAsync(10, default));
+        var next = Assert.Single(await queue.ClaimAsync(10, new Dictionary<Guid, int>(), default));
 
         var failure = new AttemptResult(DateTime.UtcNow, 1, 500, "http_status", null);
         Assert.Equal("succeeded", await queue.CompleteAsync(next, new AttemptResult(DateTime.UtcNow, 1, 200, null, null), default));
@@ -211,6 +214,25 @@ public class DeliveryTests
         await tenant.DeliveryAsync(recent);
     }
 
+    [Fact]
+    public async Task Old_events_of_a_disabled_endpoint_are_deleted()
+    {
+        await using var system = await TestSystem.StartAsync();
+        var tenant = await system.CreateTenantAsync();
+        var (disabled, _) = await tenant.AddEndpointAsync("http://example.com/", ["a"]);
+        await tenant.AddEndpointAsync("http://example.com/", ["b"]);
+        var (first, second) = (await tenant.SendEventAsync("a"), await tenant.SendEventAsync("b"));
+        await TestTenant.ReadAsync(await tenant.Client.PatchAsJsonAsync($"/v1/endpoints/{disabled}", new { enabled = false }));
+        await using var db = await system.Db.OpenConnectionAsync();
+        await db.ExecuteAsync("update events set created_at = now() - interval '31 days'");
+
+        using var host = Hookline.Worker.WorkerProgram.Build([], b =>
+            Microsoft.Extensions.Configuration.MemoryConfigurationBuilderExtensions.AddInMemoryCollection(b.Configuration, system.Settings));
+        Assert.Equal(1, await host.Services.GetRequiredService<DeliveryQueue>().DeleteExpiredAsync(100, default));
+        Assert.Equal(HttpStatusCode.NotFound, (await tenant.Client.GetAsync($"/v1/events/{first}")).StatusCode);
+        await tenant.DeliveryAsync(second);
+    }
+
     private sealed class FixedResolver(IPAddress address) : IHostResolver
     {
         public Task<IPAddress[]> ResolveAsync(string host, CancellationToken ct) => Task.FromResult(new[] { address });
@@ -245,7 +267,7 @@ public class IsolationTests
     [Fact]
     public async Task A_slow_endpoint_does_not_delay_a_healthy_one()
     {
-        await using var system = await TestSystem.StartAsync(("MaxParallel", "10"));
+        await using var system = await TestSystem.StartAsync(("MaxParallel", "20"));
         await using var slow = await TestReceiver.StartAsync();
         await using var healthy = await TestReceiver.StartAsync();
         slow.Handler = (_, http) => Task.Delay(Timeout.Infinite, http.RequestAborted).ContinueWith(_ => { });
@@ -261,6 +283,62 @@ public class IsolationTests
         for (var i = 0; i < 20; i++) await tenant.SendEventAsync("healthy");
         await Wait.ForAsync(() => healthy.Requests.Count == 20, () => "The healthy endpoint waits.", 5);
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(3), $"It took {clock.Elapsed}.");
+    }
+
+    [Fact]
+    public async Task A_tenant_with_many_slow_endpoints_does_not_delay_another_tenant()
+    {
+        await using var system = await TestSystem.StartAsync(("MaxParallel", "10"), ("RequestTimeout", "00:00:05"), ("Lease", "00:00:10"));
+        await using var slow = await TestReceiver.StartAsync();
+        await using var healthy = await TestReceiver.StartAsync();
+        slow.Handler = (_, http) => Task.Delay(Timeout.Infinite, http.RequestAborted).ContinueWith(_ => { });
+        var (first, second) = (await system.CreateTenantAsync(), await system.CreateTenantAsync());
+        for (var i = 0; i < 5; i++) await first.AddEndpointAsync(slow.Url);
+        await second.AddEndpointAsync(healthy.Url);
+        for (var i = 0; i < 10; i++) await first.SendEventAsync();
+        await system.StartWorkerAsync();
+        await Wait.ForAsync(() => slow.Requests.Count >= 5, () => "The slow endpoints got no requests.");
+        await Task.Delay(300);
+        Assert.Equal(5, slow.Requests.Count);
+
+        await second.SendEventAsync();
+        await Wait.ForAsync(() => healthy.Requests.Count == 1, () => "The other tenant waits.", 2);
+    }
+
+    [Fact]
+    public async Task A_secret_that_cannot_be_decrypted_fails_only_its_own_delivery()
+    {
+        await using var system = await TestSystem.StartAsync();
+        await using var receiver = await TestReceiver.StartAsync();
+        var (first, second) = (await system.CreateTenantAsync(), await system.CreateTenantAsync());
+        var (broken, _) = await first.AddEndpointAsync(receiver.Url);
+        await second.AddEndpointAsync(receiver.Url);
+        await using (var db = await system.Db.OpenConnectionAsync())
+            await db.ExecuteAsync("update endpoint_secrets set ciphertext = decode(repeat('00', 60), 'hex') where endpoint_id = @broken", new { broken });
+        var (bad, good) = (await first.SendEventAsync(), await second.SendEventAsync());
+        await system.StartWorkerAsync();
+
+        await second.WaitForStatusAsync(good, "succeeded");
+        Assert.Equal("secret_unreadable", (await first.WaitForStatusAsync(bad, "dead")).GetProperty("lastError").GetString());
+        // Without a signature, nothing goes out.
+        Assert.Equal(good.ToString(), Assert.Single(receiver.Requests).Id);
+    }
+
+    [Theory]
+    [InlineData(400, "closed")]
+    [InlineData(413, "closed")]
+    [InlineData(422, "closed")]
+    [InlineData(404, "open")]
+    public async Task An_event_that_the_endpoint_rejects_does_not_pause_the_endpoint(int status, string circuit)
+    {
+        await using var system = await TestSystem.StartAsync(("CircuitThreshold", "3"), ("CircuitCooldown", "00:01:00"));
+        await using var receiver = await TestReceiver.StartAsync(status);
+        var tenant = await system.CreateTenantAsync();
+        await tenant.AddEndpointAsync(receiver.Url);
+        await system.StartWorkerAsync();
+
+        await tenant.WaitForStatusAsync(await tenant.SendEventAsync(), "dead");
+        Assert.Equal(circuit, (await tenant.GetAsync("/v1/endpoints"))[0].GetProperty("circuit").GetString());
     }
 
     [Fact]

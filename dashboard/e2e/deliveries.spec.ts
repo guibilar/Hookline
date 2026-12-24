@@ -77,3 +77,40 @@ test('more than one page of deliveries', async ({ signedIn: page, tenant }) => {
   await page.getByRole('button', { name: 'Newer' }).click();
   await expect(page.locator('tbody .status')).toHaveCount(50);
 });
+
+test('exactly one page of deliveries has no older page', async ({ signedIn: page, tenant }) => {
+  await tenant.addEndpoint(HEALTHY);
+  for (let i = 0; i < 50; i++) await tenant.send('order.paid');
+  await page.goto('/#/deliveries');
+  await expect(page.locator('tbody .status')).toHaveCount(50);
+  await expect(page.getByRole('button', { name: 'Older' })).toHaveCount(0);
+});
+
+test('a filter that does not exist shows a clear message', async ({ signedIn: page, tenant }) => {
+  await tenant.addEndpoint(HEALTHY);
+  await tenant.send('order.paid');
+  await page.goto('/#/deliveries?status=lost');
+  await expect(page.getByRole('alert')).toHaveText('Use pending, succeeded or dead.');
+  await expect(page.locator('tbody')).toHaveText('Not loaded.');
+  await page.getByRole('link', { name: 'All', exact: true }).click();
+  await expect(row(page, 'order.paid')).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+
+  await page.goto('/#/deliveries?endpoint=00000000-0000-0000-0000-000000000000');
+  await expect(page.locator('tbody')).toHaveText('This endpoint does not exist.');
+  await expect(page.getByLabel('Endpoint').locator('option:checked')).toHaveText('Unknown endpoint');
+  await page.getByLabel('Endpoint').selectOption({ label: 'All endpoints' });
+  await expect(row(page, 'order.paid')).toBeVisible();
+});
+
+test('the error of a replay stays on the page', async ({ signedIn: page, tenant }) => {
+  await tenant.addEndpoint(BROKEN);
+  await tenant.send('order.refunded');
+  await page.route('**/replay', (route) => route.fulfill({ status: 500, body: '' }));
+  await page.goto('/#/deliveries');
+  await page.getByRole('button', { name: 'Replay' }).click();
+  await expect(page.getByRole('alert')).toHaveText('The API answered 500.');
+  // Two loads later, the error is still there.
+  for (let i = 0; i < 2; i++) await page.waitForResponse('**/v1/deliveries?**');
+  await expect(page.getByRole('alert')).toBeVisible();
+});

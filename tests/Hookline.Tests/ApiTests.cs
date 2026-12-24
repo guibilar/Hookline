@@ -92,11 +92,42 @@ public class ApiTests
             ("/v1/endpoints", new { }),
             ("/v1/endpoints", new { url = "http://10.0.0.1/" }),
             ("/v1/endpoints", new { url = "http://example.com/", maxConcurrency = 0 }),
+            ("/v1/endpoints", new { url = "http://example.com/\0" }),
+            ("/v1/endpoints", new { url = "http://example.com/" + new string('a', 2000) }),
+            ("/v1/endpoints", new { url = "http://example.com/", description = "a\0" }),
+            ("/v1/endpoints", new { url = "http://example.com/", description = new string('a', 201) }),
             ("/v1/endpoints", new { url = "http://example.com/", eventTypes = Array.Empty<string>() }),
         ];
         foreach (var (path, body) in bad)
             Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsJsonAsync(path, body)).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync("/v1/deliveries?status=x")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Bytes_that_are_not_UTF8_and_bad_tenant_names_are_refused()
+    {
+        await using var system = await TestSystem.StartAsync();
+        var client = (await system.CreateTenantAsync()).Client;
+        var body = new ByteArrayContent([.. "{\"type\":\"a\",\"payload\":\""u8, 0xff, 0xfe, .. "\"}"u8]);
+        body.Headers.ContentType = new("application/json");
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsync("/v1/events", body)).StatusCode);
+
+        foreach (var name in new[] { "", "a\0", new string('a', 201) })
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/admin/tenants") { Content = JsonContent.Create(new { name }) };
+            request.Headers.Add("X-Admin-Key", TestSystem.AdminKey);
+            Assert.Equal(HttpStatusCode.BadRequest, (await client.SendAsync(request)).StatusCode);
+        }
+    }
+
+    [Fact]
+    public async Task Health_shows_that_the_database_is_missing()
+    {
+        await using var system = await TestSystem.StartAsync();
+        var client = system.AnonymousClient();
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health")).StatusCode);
+        await TestServer.DropDatabaseAsync(system.Settings["Hookline:ConnectionString"]!);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("/health")).StatusCode);
     }
 
     [Fact]

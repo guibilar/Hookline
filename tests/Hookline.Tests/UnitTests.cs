@@ -128,4 +128,32 @@ public class OtherUnitTests
         options.Lease = options.RequestTimeout;
         Assert.Contains("Lease", options.Validate());
     }
+
+    [Fact]
+    public void Settings_with_a_time_that_is_not_positive_are_refused()
+    {
+        HooklineOptions Options() => new() { ConnectionString = "x", MasterKey = Convert.ToBase64String(new byte[32]) };
+        var (timeout, cooldown, retention) = (Options(), Options(), Options());
+        timeout.RequestTimeout = TimeSpan.Zero;
+        cooldown.CircuitCooldown = TimeSpan.FromSeconds(-5);
+        retention.Retention = TimeSpan.FromDays(-1);
+        foreach (var options in new[] { timeout, cooldown, retention }) Assert.Contains("must be positive", options.Validate());
+    }
+
+    [Fact]
+    public void Tenants_share_a_worker_and_leave_room_for_the_next_one()
+    {
+        Guid a = Guid.NewGuid(), b = Guid.NewGuid();
+        var none = new Dictionary<Guid, int>();
+        Assert.Equal(100, FairShare.Divide(200, none, [a])[a]);
+        Assert.Equal((66, 66), (FairShare.Divide(200, none, [a, b])[a], FairShare.Divide(200, none, [a, b])[b]));
+        // A holds its half. B gets half of the rest.
+        var running = new Dictionary<Guid, int> { [a] = 100 };
+        Assert.True(FairShare.IsFull(100, 100));
+        Assert.Equal((0, 50), (FairShare.Divide(100, running, [a, b])[a], FairShare.Divide(100, running, [a, b])[b]));
+        // The last place goes to a tenant that has none, also in a worker with one place.
+        Assert.Equal((0, 1), (FairShare.Divide(1, running, [a, b])[a], FairShare.Divide(1, running, [a, b])[b]));
+        Assert.Equal(1, FairShare.Divide(1, none, [a])[a]);
+        Assert.False(FairShare.IsFull(1, 0));
+    }
 }

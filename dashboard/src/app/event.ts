@@ -1,15 +1,17 @@
 import { DatePipe, Location } from '@angular/common';
 import { HttpClient } from '@angular/common/http';
 import { Component, OnInit, computed, inject, input, signal } from '@angular/core';
+import { Router } from '@angular/router';
 import { Attempt, EventDetail, STATUS_LABEL, answer, errorText, poll, relative, shortUrl } from './api';
 import { Copy } from './copy';
+import { formatJson } from './json';
 
 @Component({
   imports: [DatePipe, Copy],
   template: `
-    <button class="back" (click)="location.back()">← Back</button>
-    @if (error()) {
-      <p class="error" role="alert">{{ error() }}</p>
+    <button class="back" (click)="back()">← Back</button>
+    @if (error() || loadError(); as text) {
+      <p class="error" role="alert">{{ text }}</p>
     }
     @if (event(); as e) {
       <div class="title">
@@ -68,13 +70,17 @@ import { Copy } from './copy';
 })
 export class EventPage implements OnInit {
   private readonly http = inject(HttpClient);
-  protected readonly location = inject(Location);
+  private readonly router = inject(Router);
+  private readonly location = inject(Location);
   readonly id = input.required<string>();
   protected readonly label = STATUS_LABEL;
   protected readonly shortUrl = shortUrl;
   protected readonly answer = answer;
   private readonly detail = signal<EventDetail | null>(null);
+  /** The problem of the last action. It stays until an action succeeds. */
   protected readonly error = signal('');
+  /** The problem of the last load. The next good load removes it. */
+  protected readonly loadError = signal('');
   protected readonly event = computed(() => {
     const e = this.detail();
     return e && {
@@ -82,7 +88,7 @@ export class EventPage implements OnInit {
       deliveries: e.deliveries.map((d) => ({ ...d, attempts: e.attempts.filter((a) => a.deliveryId === d.id) })),
     };
   });
-  protected readonly body = computed(() => JSON.stringify(JSON.parse(this.detail()?.body ?? 'null'), null, 2));
+  protected readonly body = computed(() => formatJson(this.detail()?.body ?? ''));
 
   constructor() {
     poll(() => this.load());
@@ -90,6 +96,13 @@ export class EventPage implements OnInit {
 
   ngOnInit() {
     this.load();
+  }
+
+  /** A direct link has no earlier page of the dashboard, and the history leads out of it. */
+  protected back() {
+    const state = this.location.getState() as { navigationId?: number } | null;
+    if ((state?.navigationId ?? 1) > 1) this.location.back();
+    else this.router.navigate(['/deliveries']);
   }
 
   /** The time from the intake to the attempt shows the delay and the backoff better than a clock time. */
@@ -105,7 +118,10 @@ export class EventPage implements OnInit {
 
   protected replay(id: string) {
     this.http.post(`/v1/deliveries/${id}/replay`, null).subscribe({
-      next: () => this.load(),
+      next: () => {
+        this.error.set('');
+        this.load();
+      },
       error: (e) => this.error.set(errorText(e)),
     });
   }
@@ -114,9 +130,9 @@ export class EventPage implements OnInit {
     this.http.get<EventDetail>(`/v1/events/${this.id()}`).subscribe({
       next: (e) => {
         this.detail.set(e);
-        this.error.set('');
+        this.loadError.set('');
       },
-      error: (e) => this.error.set(e.status === 404 ? 'This event does not exist.' : errorText(e)),
+      error: (e) => this.loadError.set(e.status === 404 ? 'This event does not exist.' : errorText(e)),
     });
   }
 }

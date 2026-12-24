@@ -28,3 +28,27 @@ test('an unknown event shows a clear message', async ({ signedIn: page }) => {
   await page.goto('/#/events/00000000-0000-0000-0000-000000000000');
   await expect(page.getByRole('alert')).toHaveText('This event does not exist.');
 });
+
+test('the request body has the exact data of the event', async ({ signedIn: page, tenant }) => {
+  const id = await tenant.sendText('{"type":"a","payload":{"id":12345678901234567890,"price":1.10,"2":"b","1":"a \\"{,}\\\\","none":{},"list":[1,[ ]]}}');
+  await page.goto(`/#/events/${id}`);
+  await expect(page.locator('pre')).toContainText(`  "data": {
+    "id": 12345678901234567890,
+    "price": 1.10,
+    "2": "b",
+    "1": "a \\"{,}\\\\",
+    "none": {},
+    "list": [
+      1,
+      []
+    ]
+  }
+}`);
+});
+
+test('Back on a direct link stays in the dashboard', async ({ signedIn: page, tenant }) => {
+  const id = await tenant.send('order.paid');
+  await page.goto(`/#/events/${id}`);
+  await page.getByRole('button', { name: 'Back' }).click();
+  await expect(page.getByRole('heading', { name: 'Deliveries' })).toBeVisible();
+});

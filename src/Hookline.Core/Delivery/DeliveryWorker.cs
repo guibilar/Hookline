@@ -10,7 +10,7 @@ namespace Hookline.Core.Delivery;
 public sealed class DeliveryWorker(DeliveryQueue queue, WebhookSender sender, IOptions<HooklineOptions> options,
     ILogger<DeliveryWorker> logger) : BackgroundService
 {
-    private readonly ConcurrentDictionary<Guid, Task> _running = new();
+    private readonly ConcurrentDictionary<Guid, (Guid TenantId, Task Task)> _running = new();
     private readonly SemaphoreSlim _wake = new(0, 1);
 
     protected override async Task ExecuteAsync(CancellationToken stop)
@@ -27,7 +27,8 @@ public sealed class DeliveryWorker(DeliveryQueue queue, WebhookSender sender, IO
                     try
                     {
                         // The claim does not use the stop token: a stop after the commit loses the leases until they expire.
-                        var deliveries = await queue.ClaimAsync(free, CancellationToken.None);
+                        var deliveries = await queue.ClaimAsync(free,
+                            _running.Values.CountBy(r => r.TenantId).ToDictionary(), CancellationToken.None);
                         claimed = deliveries.Count;
                         foreach (var delivery in deliveries) Start(delivery);
                     }
@@ -44,14 +45,14 @@ public sealed class DeliveryWorker(DeliveryQueue queue, WebhookSender sender, IO
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
 
         // A normal stop completes the requests in progress. After a crash, their leases expire.
-        await Task.WhenAll(_running.Values);
+        await Task.WhenAll(_running.Values.Select(r => r.Task));
     }
 
     private void Start(ClaimedDelivery delivery)
     {
         // The dictionary gets the task before the task can remove itself.
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _running[delivery.LeaseToken] = RunAsync();
+        _running[delivery.LeaseToken] = (delivery.TenantId, RunAsync());
         ready.SetResult();
 
         async Task RunAsync()
@@ -85,6 +86,8 @@ public sealed class DeliveryWorker(DeliveryQueue queue, WebhookSender sender, IO
         activity?.SetTag("hookline.attempt", delivery.AttemptCount + 1);
 
         var result = await sender.SendAsync(delivery);
+        if (result.Error == WebhookSender.UnreadableSecret)
+            logger.LogError("The secret of endpoint {EndpointId} cannot be decrypted. Examine Hookline:MasterKey, or make a new secret.", delivery.EndpointId);
         var status = await queue.CompleteAsync(delivery, result, CancellationToken.None);
 
         activity?.SetTag("http.response.status_code", result.StatusCode);

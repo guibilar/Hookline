@@ -10,6 +10,7 @@ public sealed class ClaimedDelivery
     public Guid Id { get; init; }
     public Guid EventId { get; init; }
     public Guid EndpointId { get; init; }
+    public Guid TenantId { get; init; }
     public Guid LeaseToken { get; init; }
     public int AttemptCount { get; init; }
     public DateTime CreatedAt { get; init; }
@@ -17,50 +18,66 @@ public sealed class ClaimedDelivery
     public string Type { get; init; } = "";
     public string? TraceParent { get; init; }
     public string Url { get; set; } = "";
+    /// <summary>Empty if a secret cannot be decrypted. Such a delivery fails, because nobody can sign it.</summary>
     public IReadOnlyList<string> Secrets { get; set; } = [];
 }
 
 public sealed record AttemptResult(DateTime StartedAt, int DurationMs, int? StatusCode, string? Error, string? ResponseBody)
 {
     public bool Success => Error is null;
+
+    /// <summary>
+    /// The endpoint works, but it does not accept this event. The retries of one bad event must not pause the endpoint
+    /// for the good ones.
+    /// </summary>
+    public bool RejectsEvent => StatusCode is 400 or 413 or 422;
 }
 
 /// <summary>The queue in PostgreSQL. See docs/design.md for the reasons.</summary>
 public sealed class DeliveryQueue(NpgsqlDataSource db, SecretProtector protector, IOptions<HooklineOptions> options)
 {
-    /// <summary>Takes up to <paramref name="batch"/> due deliveries and gives each a lease.</summary>
-    public async Task<IReadOnlyList<ClaimedDelivery>> ClaimAsync(int batch, CancellationToken ct)
+    /// <summary>
+    /// Takes up to <paramref name="batch"/> due deliveries and gives each a lease. <paramref name="running"/> has the
+    /// deliveries of each tenant that the worker sends now.
+    /// </summary>
+    public async Task<IReadOnlyList<ClaimedDelivery>> ClaimAsync(int batch, IReadOnlyDictionary<Guid, int> running, CancellationToken ct)
     {
+        var full = running.Where(r => FairShare.IsFull(batch, r.Value)).Select(r => r.Key).ToArray();
         await using var connection = await db.OpenConnectionAsync(ct);
         await using var tx = await connection.BeginTransactionAsync(ct);
 
         // Step 1: lock the endpoints that have work. Other workers skip them, so no two workers count the free
         // places of one endpoint at the same time. NO KEY UPDATE does not block the insert of new deliveries.
+        // The count here only keeps full endpoints out of the 100; the count that decides is in step 2.
         var endpoints = (await connection.QueryAsync<EndpointRow>(new CommandDefinition("""
-            select e.id, e.url, case when e.circuit_open_until is null then e.max_concurrency else 1 end as capacity
+            select e.id, e.tenant_id, e.url, case when e.circuit_open_until is null then e.max_concurrency else 1 end as capacity
             from endpoints e
-            where e.enabled
+            where e.enabled and e.tenant_id <> all(@full)
               and (e.circuit_open_until is null or e.circuit_open_until <= now())
               and exists (select 1 from deliveries d
                           where d.endpoint_id = e.id and d.status = 'pending' and d.next_attempt_at <= now())
+              and (select count(*) from deliveries d
+                   where d.endpoint_id = e.id and d.lease_token is not null and d.next_attempt_at > now())
+                  < case when e.circuit_open_until is null then e.max_concurrency else 1 end
             order by random()
             limit 100
             for no key update of e skip locked
-            """, transaction: tx, cancellationToken: ct))).ToDictionary(e => e.Id);
+            """, new { full }, tx, cancellationToken: ct))).ToDictionary(e => e.Id);
         if (endpoints.Count == 0) return [];
 
         // Step 2 is a new statement, so it sees all claims that were committed before the lock.
-        // The order by place gives each endpoint a turn: a long queue does not fill the batch.
+        // The order by turn gives each tenant a turn, and in it each endpoint: a long queue does not fill the batch.
         var ids = endpoints.Keys.ToArray();
+        var shares = FairShare.Divide(batch, running, endpoints.Values.Select(e => e.TenantId));
         var claimed = (await connection.QueryAsync<ClaimedDelivery>(new CommandDefinition("""
             with capacity as (
-                select t.id, t.capacity - (select count(*) from deliveries d
+                select t.id, t.tenant_id, t.share, t.capacity - (select count(*) from deliveries d
                                            where d.endpoint_id = t.id and d.lease_token is not null
                                              and d.next_attempt_at > now()) as free
-                from unnest(@ids, @capacities) as t (id, capacity)
+                from unnest(@ids, @tenants, @shares, @capacities) as t (id, tenant_id, share, capacity)
             ),
-            picked as (
-                select q.id
+            open as (
+                select q.id, c.share, row_number() over (partition by c.tenant_id order by q.place) as turn
                 from capacity c
                 cross join lateral (
                     select due.id, row_number() over (order by due.next_attempt_at) as place
@@ -70,20 +87,23 @@ public sealed class DeliveryQueue(NpgsqlDataSource db, SecretProtector protector
                           limit @batch) due
                 ) q
                 where q.place <= c.free
-                order by q.place
-                limit @batch
+            ),
+            picked as (
+                select id from open where turn <= share order by turn limit @batch
             )
             update deliveries d
             set expired_leases = d.expired_leases + (d.lease_token is not null)::int,
                 lease_token = gen_random_uuid(), next_attempt_at = now() + make_interval(secs => @lease)
             from picked p, events ev
             where d.id = p.id and ev.id = d.event_id and d.status = 'pending' and d.next_attempt_at <= now()
-            returning d.id, d.event_id, d.endpoint_id, d.lease_token, d.attempt_count, d.created_at,
+            returning d.id, d.event_id, d.endpoint_id, d.tenant_id, d.lease_token, d.attempt_count, d.created_at,
                       ev.body, ev.type, ev.trace_parent
             """,
             new
             {
                 ids,
+                tenants = ids.Select(id => endpoints[id].TenantId).ToArray(),
+                shares = ids.Select(id => shares[endpoints[id].TenantId]).ToArray(),
                 capacities = ids.Select(id => endpoints[id].Capacity).ToArray(),
                 batch,
                 lease = options.Value.Lease.TotalSeconds,
@@ -98,13 +118,20 @@ public sealed class DeliveryQueue(NpgsqlDataSource db, SecretProtector protector
         await tx.CommitAsync(ct);
         if (secrets is null) return [];
 
-        var plain = secrets.ToDictionary(g => g.Key, g => g.Select(s => protector.Unprotect(g.Key, s.Ciphertext)).ToArray());
+        var plain = secrets.ToDictionary(g => g.Key, g => Decrypt(g.Key, g));
         foreach (var delivery in claimed)
         {
             delivery.Url = endpoints[delivery.EndpointId].Url;
             delivery.Secrets = plain.GetValueOrDefault(delivery.EndpointId, []);
         }
         return claimed;
+    }
+
+    /// <summary>One damaged secret must not stop the deliveries of the other endpoints in the batch.</summary>
+    private string[] Decrypt(Guid endpointId, IEnumerable<SecretRow> secrets)
+    {
+        try { return secrets.Select(s => protector.Unprotect(endpointId, s.Ciphertext)).ToArray(); }
+        catch (Exception) { return []; }
     }
 
     /// <summary>
@@ -122,7 +149,7 @@ public sealed class DeliveryQueue(NpgsqlDataSource db, SecretProtector protector
         // First the circuit, then the delivery: the delivery keeps its place at the endpoint until the circuit is up to
         // date, so no claim can come between the two. The answer of the endpoint counts also if the lease is lost.
         // Two transactions, so that a crash between them costs only one count of the circuit.
-        await connection.ExecuteAsync(new CommandDefinition(result.Success
+        if (!result.RejectsEvent) await connection.ExecuteAsync(new CommandDefinition(result.Success
             ? """
               update endpoints set consecutive_failures = 0, circuit_open_until = null
               where id = @EndpointId and (consecutive_failures > 0 or circuit_open_until is not null)
@@ -166,7 +193,8 @@ public sealed class DeliveryQueue(NpgsqlDataSource db, SecretProtector protector
             """, cancellationToken: ct));
     }
 
-    /// <summary>Deletes one batch of old events with their deliveries and attempts. Pending work is kept.</summary>
+    /// <summary>Deletes one batch of old events with their deliveries and attempts. Pending work is kept, but not for ever
+    /// if its endpoint is disabled.</summary>
     public async Task<int> DeleteExpiredAsync(int batch, CancellationToken ct)
     {
         await using var connection = await db.OpenConnectionAsync(ct);
@@ -174,7 +202,8 @@ public sealed class DeliveryQueue(NpgsqlDataSource db, SecretProtector protector
             delete from events where id in (
                 select e.id from events e
                 where e.created_at < now() - make_interval(secs => @retention)
-                  and not exists (select 1 from deliveries d where d.event_id = e.id and d.status = 'pending')
+                  and not exists (select 1 from deliveries d join endpoints ep on ep.id = d.endpoint_id
+                                  where d.event_id = e.id and d.status = 'pending' and ep.enabled)
                 order by e.created_at limit @batch
                 for update skip locked)
             """, new { retention = options.Value.Retention.TotalSeconds, batch }, cancellationToken: ct));
@@ -183,6 +212,7 @@ public sealed class DeliveryQueue(NpgsqlDataSource db, SecretProtector protector
     private sealed class EndpointRow
     {
         public Guid Id { get; init; }
+        public Guid TenantId { get; init; }
         public string Url { get; init; } = "";
         public int Capacity { get; init; }
     }

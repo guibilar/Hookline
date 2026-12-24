@@ -18,8 +18,8 @@ public sealed class HooklineOptions
     /// <summary>Host names that can resolve to a private address. For local receivers only.</summary>
     public string[] AllowedPrivateHosts { get; set; } = [];
 
-    /// <summary>The most deliveries that one worker sends at the same time.</summary>
-    public int MaxParallel { get; set; } = 100;
+    /// <summary>The most deliveries that one worker sends at the same time. One tenant can use half of them.</summary>
+    public int MaxParallel { get; set; } = 200;
 
     public int DefaultMaxConcurrency { get; set; } = 20;
     public TimeSpan PollInterval { get; set; } = TimeSpan.FromMilliseconds(200);
@@ -36,7 +36,7 @@ public sealed class HooklineOptions
     public int CircuitThreshold { get; set; } = 5;
     public TimeSpan CircuitCooldown { get; set; } = TimeSpan.FromSeconds(30);
 
-    /// <summary>Events older than this are deleted, if no delivery of them is pending.</summary>
+    /// <summary>Events older than this are deleted, if no enabled endpoint waits for them.</summary>
     public TimeSpan Retention { get; set; } = TimeSpan.FromDays(30);
 
     public string? Validate()
@@ -45,6 +45,8 @@ public sealed class HooklineOptions
         var key = new byte[33];
         if (!Convert.TryFromBase64String(MasterKey, key, out var length) || length != 32)
             return "Hookline:MasterKey must be base64 of 32 bytes. Make one with: openssl rand -base64 32";
+        if (RequestTimeout <= TimeSpan.Zero || CircuitCooldown <= TimeSpan.Zero || Retention <= TimeSpan.Zero)
+            return "Hookline: RequestTimeout, CircuitCooldown and Retention must be positive.";
         // A short lease lets a second worker send a delivery that the first worker still sends.
         if (Lease < RequestTimeout * 2) return "Hookline:Lease must be at least two times Hookline:RequestTimeout.";
         if (MaxParallel < 1 || MaxAttempts < 1 || CircuitThreshold < 1 || DefaultMaxConcurrency is < 1 or > 1000)

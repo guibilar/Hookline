@@ -10,6 +10,7 @@ namespace Hookline.Core.Delivery;
 /// <summary>Sends one signed request. It never throws for a problem of the receiver: the result has the error.</summary>
 public sealed class WebhookSender : IDisposable
 {
+    public const string UnreadableSecret = "secret_unreadable";
     private const int MaxResponseBytes = 1024;
     private readonly HttpClient _client;
     private readonly TimeSpan _timeout;
@@ -34,6 +35,7 @@ public sealed class WebhookSender : IDisposable
     public async Task<AttemptResult> SendAsync(ClaimedDelivery delivery)
     {
         var startedAt = DateTime.UtcNow;
+        if (delivery.Secrets.Count == 0) return new AttemptResult(startedAt, 0, null, UnreadableSecret, null);
         var clock = Stopwatch.StartNew();
         int? statusCode = null;
         string? error = null, responseBody = null;

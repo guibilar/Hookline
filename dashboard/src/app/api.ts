@@ -107,6 +107,7 @@ export function relative(time: string): string {
 export function answer(statusCode: number | null, error: string | null): string {
   if (statusCode) return `HTTP ${statusCode}`;
   if (error === 'timeout') return 'No answer in time';
+  if (error === 'secret_unreadable') return 'Secret not readable: make a new one';
   if (error === 'blocked_address') return 'Private address blocked';
   if (error?.startsWith('connection: ')) return `No connection (${error.slice(12)})`;
   return error ?? '';

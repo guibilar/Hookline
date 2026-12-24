@@ -36,11 +36,14 @@ const PAGE = 50;
         @for (e of endpoints(); track e.id) {
           <option [value]="e.id" [selected]="e.id === endpoint()">{{ shortUrl(e.url) }}</option>
         }
+        @if (unknownEndpoint(); as id) {
+          <option [value]="id" selected>Unknown endpoint</option>
+        }
       </select>
     </div>
 
-    @if (error()) {
-      <p class="error" role="alert">{{ error() }}</p>
+    @if (error() || loadError(); as text) {
+      <p class="error" role="alert">{{ text }}</p>
     }
 
     <div class="card">
@@ -74,10 +77,10 @@ const PAGE = 50;
       </table>
     </div>
 
-    @if (cursors().length || rows().length === page) {
+    @if (cursors().length || more()) {
       <div class="pages">
         <button class="quiet" [disabled]="!cursors().length" (click)="newer()">Newer</button>
-        <button class="quiet" [disabled]="rows().length < page" (click)="older()">Older</button>
+        <button class="quiet" [disabled]="!more()" (click)="older()">Older</button>
       </div>
     }
   `,
@@ -89,7 +92,6 @@ export class DeliveriesPage {
   readonly status = input<string>();
   readonly endpoint = input<string>();
 
-  protected readonly page = PAGE;
   protected readonly label = STATUS_LABEL;
   protected readonly shortUrl = shortUrl;
   protected readonly relative = relative;
@@ -97,12 +99,21 @@ export class DeliveriesPage {
   /** The last row of each page before this one. */
   protected readonly cursors = signal<string[]>([]);
   protected readonly rows = signal<Delivery[]>([]);
+  protected readonly more = signal(false);
   protected readonly endpoints = signal<Endpoint[]>([]);
+  protected readonly endpointsLoaded = signal(false);
   protected readonly loaded = signal(false);
+  /** The problem of the last action. It stays until an action succeeds. */
   protected readonly error = signal('');
+  /** The problem of the last load. The next good load removes it. */
+  protected readonly loadError = signal('');
   private request = 0;
 
   protected readonly paused = computed(() => this.endpoints().filter((e) => e.enabled && e.circuit !== 'closed' && e.id !== this.endpoint()));
+  /** A link can have an endpoint that does not exist. The list must not look like the list of all endpoints. */
+  protected readonly unknownEndpoint = computed(() =>
+    this.endpointsLoaded() && this.endpoint() && !this.endpoints().some((e) => e.id === this.endpoint()) ? this.endpoint() : null,
+  );
   protected readonly tabs = computed(() => {
     const shown = this.endpoints().filter((e) => !this.endpoint() || e.id === this.endpoint());
     return [
@@ -113,7 +124,8 @@ export class DeliveriesPage {
     ];
   });
   protected readonly emptyText = computed(() => {
-    if (!this.loaded()) return 'Loading…';
+    if (!this.loaded()) return this.loadError() ? 'Not loaded.' : 'Loading…';
+    if (this.unknownEndpoint()) return 'This endpoint does not exist.';
     if (!this.endpoints().length) return 'No endpoints yet. Add one on the Endpoints page, then send an event.';
     if (this.status() === 'dead') return 'No dead deliveries.';
     if (this.status() === 'pending') return 'Nothing waits. All deliveries are done.';
@@ -126,6 +138,7 @@ export class DeliveriesPage {
       this.endpoint();
       untracked(() => {
         this.cursors.set([]);
+        this.error.set('');
         this.load();
       });
     });
@@ -160,28 +173,47 @@ export class DeliveriesPage {
 
   protected replay(d: Delivery) {
     this.http.post(`/v1/deliveries/${d.id}/replay`, null).subscribe({
-      next: () => this.load(),
+      next: () => {
+        this.error.set('');
+        this.load();
+      },
       error: (e) => this.error.set(errorText(e)),
     });
   }
 
   private load() {
+    // One row more than the page shows if there is an older page.
     // An old answer must not replace the answer for a newer filter.
     const request = ++this.request;
-    const params: Record<string, string | number> = { limit: PAGE };
+    const params: Record<string, string | number> = { limit: PAGE + 1 };
     if (this.status()) params['status'] = this.status()!;
     if (this.endpoint()) params['endpointId'] = this.endpoint()!;
     const before = this.cursors().at(-1);
     if (before) params['before'] = before;
-    this.http.get<Endpoint[]>('/v1/endpoints').subscribe({ next: (e) => this.endpoints.set(e), error: () => {} });
+    this.http.get<Endpoint[]>('/v1/endpoints').subscribe({
+      next: (e) => {
+        this.endpoints.set(e);
+        this.endpointsLoaded.set(true);
+      },
+      error: () => {},
+    });
     this.http.get<Delivery[]>('/v1/deliveries', { params }).subscribe({
       next: (rows) => {
         if (request !== this.request) return;
-        this.rows.set(rows);
+        this.rows.set(rows.slice(0, PAGE));
+        this.more.set(rows.length > PAGE);
         this.loaded.set(true);
-        this.error.set('');
+        this.loadError.set('');
       },
-      error: (e) => request === this.request && this.error.set(errorText(e)),
+      error: (e) => {
+        if (request !== this.request) return;
+        this.loadError.set(errorText(e));
+        // The API refused the filter, so the rows are from another one.
+        if (e.status !== 400) return;
+        this.rows.set([]);
+        this.more.set(false);
+        this.loaded.set(false);
+      },
     });
   }
 }

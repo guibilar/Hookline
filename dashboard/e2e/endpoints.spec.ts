@@ -1,4 +1,11 @@
+import type { Route } from '@playwright/test';
 import { BROKEN, HEALTHY, expect, row, test } from './fixtures';
+
+/** Gives a double click the time to send a second request. */
+async function slowly(route: Route) {
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await route.continue();
+}
 
 test('repair a broken endpoint: change its URL and replay its dead deliveries', async ({ signedIn: page, tenant }) => {
   await tenant.addPausedEndpoint();
@@ -59,6 +66,7 @@ test('a new secret needs a confirmation', async ({ signedIn: page, tenant }) => 
   await tenant.addEndpoint(HEALTHY);
   await page.goto('/#/endpoints');
   let rotations = 0;
+  await page.route('**/rotate-secret', slowly);
   page.on('request', (r) => { if (r.url().endsWith('/rotate-secret')) rotations++; });
 
   await page.getByRole('button', { name: 'New secret' }).click();
@@ -67,7 +75,7 @@ test('a new secret needs a confirmation', async ({ signedIn: page, tenant }) => 
   expect(rotations).toBe(0);
 
   await page.getByRole('button', { name: 'New secret' }).click();
-  await page.getByRole('button', { name: 'Make new secret' }).click();
+  await page.getByRole('button', { name: 'Make new secret' }).dblclick();
   await expect(page.getByRole('dialog', { name: 'New secret' }).locator('code')).toHaveText(/^whsec_/);
   expect(rotations).toBe(1);
 });
@@ -86,4 +94,25 @@ test('a disabled endpoint gets no new events until it is enabled', async ({ sign
   await page.getByRole('link', { name: 'Deliveries' }).click();
   await expect(row(page, 'while.enabled')).toContainText('Delivered');
   await expect(row(page, 'while.disabled')).toHaveCount(0);
+});
+
+test('a double click adds one endpoint', async ({ signedIn: page }) => {
+  await page.route('**/v1/endpoints', slowly);
+  await page.goto('/#/endpoints');
+  await page.getByRole('button', { name: 'Add endpoint' }).click();
+  await page.getByLabel('URL').fill(HEALTHY);
+  await page.getByRole('dialog').getByRole('button', { name: 'Add endpoint' }).dblclick();
+  await page.getByRole('button', { name: 'Done' }).click();
+  await page.reload();
+  await expect(row(page, HEALTHY)).toHaveCount(1);
+});
+
+test('the error of an API failure goes away when the API answers again', async ({ signedIn: page, tenant }) => {
+  await tenant.addEndpoint(HEALTHY);
+  await page.goto('/#/endpoints');
+  await expect(row(page, HEALTHY)).toBeVisible();
+  await page.route('**/v1/endpoints', (route) => route.abort());
+  await expect(page.getByRole('alert')).toHaveText('The API does not answer.');
+  await page.unroute('**/v1/endpoints');
+  await expect(page.getByRole('alert')).toHaveCount(0);
 });
