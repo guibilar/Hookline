@@ -127,7 +127,11 @@ public sealed class TestSystem : IAsyncDisposable
             ["Hookline:MaxAttempts"] = "3",
             ["Hookline:CircuitThreshold"] = "1000",
         };
-        foreach (var (key, value) in overrides) settings["Hookline:" + key] = value;
+        foreach (var (key, value) in overrides)
+        {
+            if (key == "ConnectionOptions") settings["Hookline:ConnectionString"] += ";" + value;
+            else settings["Hookline:" + key] = value;
+        }
         return new TestSystem(settings);
     }
 

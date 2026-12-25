@@ -98,6 +98,16 @@ public sealed class Store(NpgsqlDataSource db, SecretProtector protector)
     public async Task<(AcceptOutcome Outcome, Guid Id)> AcceptEventAsync(Guid tenantId, string type, string payload,
         string? idempotencyKey, string? traceParent)
     {
+        while (true)
+        {
+            // Null: the first event with this key was deleted after the insert found it. Now the key is free.
+            if (await TryAcceptEventAsync(tenantId, type, payload, idempotencyKey, traceParent) is { } result) return result;
+        }
+    }
+
+    private async Task<(AcceptOutcome Outcome, Guid Id)?> TryAcceptEventAsync(Guid tenantId, string type, string payload,
+        string? idempotencyKey, string? traceParent)
+    {
         var id = Guid.CreateVersion7();
         var body = $$"""{"type":{{JsonSerializer.Serialize(type)}},"timestamp":"{{DateTime.UtcNow:O}}","data":{{payload}}}""";
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(type + "\n" + payload));
@@ -112,9 +122,10 @@ public sealed class Store(NpgsqlDataSource db, SecretProtector protector)
             """, new { id, tenantId, type, body, idempotencyKey, hash, traceParent }, tx);
         if (inserted == 0)
         {
-            var first = await c.QuerySingleAsync<(Guid Id, byte[] Hash)>(
+            var first = await c.QuerySingleOrDefaultAsync<(Guid Id, byte[]? Hash)>(
                 "select id, request_hash from events where tenant_id = @tenantId and idempotency_key = @idempotencyKey",
                 new { tenantId, idempotencyKey }, tx);
+            if (first.Hash is null) return null;
             return (first.Hash.AsSpan().SequenceEqual(hash) ? AcceptOutcome.Duplicate : AcceptOutcome.KeyConflict, first.Id);
         }
         await c.ExecuteAsync("""

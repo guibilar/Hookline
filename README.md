@@ -67,7 +67,7 @@ All `/v1` requests need `Authorization: Bearer <API key>`.
 | `GET`, `POST /v1/endpoints` | List or add endpoints. The secret is shown only once |
 | `PATCH /v1/endpoints/{id}` | Change the URL, event types, limit, or `enabled` |
 | `POST /v1/endpoints/{id}/rotate-secret` | Make a new secret: `{"overlapHours": 24}` |
-| `POST /v1/endpoints/{id}/replay` | Replay the dead deliveries of a time range: `{"from": …, "to": …}` |
+| `POST /v1/endpoints/{id}/replay` | Replay the dead deliveries of a time range: `{"from": …, "to": …}` (`to` is optional) |
 | `GET /v1/deliveries` | Filter with `status`, `endpointId`, `before`, `limit` |
 | `POST /v1/deliveries/{id}/replay` | Replay one delivery |
 

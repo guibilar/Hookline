@@ -20,6 +20,9 @@ The usual pattern is `FOR UPDATE SKIP LOCKED` on the job rows. Here, it cannot h
 
 Step 2 must be a new statement. In `READ COMMITTED`, a statement sees the data from its own start, so a single statement can miss a claim that committed just before the lock. The batch takes one delivery of each endpoint in turn, so a long queue does not fill it.
 
+### The queries do not trust the statistics
+PostgreSQL selects a query plan from statistics that can be minutes old. After a replay of 300,000 deliveries, they still say that nothing is pending. A plan that scans "the few pending rows" then takes seconds for each claim. So the claim and the cleanup find each delivery by its ID, or by its endpoint or event, and leave the planner no other index.
+
 ### Tenants share a worker
 An endpoint limit is not enough: a tenant with many slow endpoints can fill all places of a worker. So a tenant can hold only as many places as stay free. One tenant gets half of a worker, two get a third each, and a tenant that sends its first event finds room. The cost is that one tenant alone cannot use a full worker.
 

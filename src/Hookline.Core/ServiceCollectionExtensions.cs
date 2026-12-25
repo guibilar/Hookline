@@ -17,7 +17,7 @@ public static class ServiceCollectionExtensions
         DefaultTypeMap.MatchNamesWithUnderscores = true;
         services.AddSingleton<IValidateOptions<HooklineOptions>, OptionsValidator>();
         services.AddOptions<HooklineOptions>().Bind(configuration.GetSection(HooklineOptions.Section)).ValidateOnStart();
-        services.AddSingleton(sp => NpgsqlDataSource.Create(sp.GetRequiredService<IOptions<HooklineOptions>>().Value.ConnectionString));
+        services.AddSingleton(sp => NpgsqlDataSource.Create(sp.GetRequiredService<IOptions<HooklineOptions>>().Value.LimitedConnectionString()));
         services.TryAddSingleton<IHostResolver, DnsHostResolver>();
         services.AddSingleton<Migrator>();
         services.AddSingleton<SecretProtector>();

@@ -38,7 +38,11 @@ public sealed partial class Program
         var app = builder.Build();
         await app.Services.GetRequiredService<Migrator>().RunAsync();
 
-        app.UseExceptionHandler();
+        app.UseExceptionHandler(new ExceptionHandlerOptions
+        {
+            // 503 tells the sender that the same request can work later: the database is down, or has no free connection.
+            StatusCodeSelector = e => e is NpgsqlException { IsTransient: true } ? 503 : 500,
+        });
         app.UseStatusCodePages();
         app.Use((http, next) =>
         {
@@ -154,10 +158,10 @@ public sealed partial class Program
 
         api.MapPost("/endpoints/{id:guid}/replay", async (Guid id, ReplayInput input, HttpContext http, Store store) =>
         {
-            if (input.From is null || input.To is null || input.From >= input.To)
-                return Problem("from", "Give a from time and a later to time.");
+            if (input.From is null || input.From >= input.To)
+                return Problem("from", "Give a from time, and a later to time or none.");
             if ((await store.ListEndpointsAsync(Tenant(http), id)).Count == 0) return Results.NotFound();
-            var count = await store.ReplayAsync(Tenant(http), null, id, input.From.Value.UtcDateTime, input.To.Value.UtcDateTime,
+            var count = await store.ReplayAsync(Tenant(http), null, id, input.From.Value.UtcDateTime, input.To?.UtcDateTime,
                 input.IncludeSucceeded ? ["dead", "succeeded"] : ["dead"]);
             return Results.Accepted(null, new { count });
         });

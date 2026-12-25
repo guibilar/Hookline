@@ -22,6 +22,12 @@ export class Tenant {
     return (await this.post<{ endpoint: { id: string } }>('/v1/endpoints', { url, ...options })).endpoint.id;
   }
 
+  async changeEndpoint(id: string, data: object) {
+    const response = await this.request.patch(`/v1/endpoints/${id}`, { data, headers: { Authorization: `Bearer ${this.key}` } });
+    expect(response.ok()).toBe(true);
+    return response.json();
+  }
+
   async send(type: string, payload: unknown = {}): Promise<string> {
     return (await this.post<{ id: string }>('/v1/events', { type, payload })).id;
   }

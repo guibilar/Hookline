@@ -203,7 +203,7 @@ public class DeliveryTests
         var (done, pending, recent) = (await tenant.SendEventAsync(), await tenant.SendEventAsync(), await tenant.SendEventAsync());
         await using var db = await system.Db.OpenConnectionAsync();
         await db.ExecuteAsync("""
-            update deliveries set status = 'succeeded' where event_id <> @pending;
+            update deliveries set status = 'succeeded', completed_at = now() where event_id <> @pending;
             update events set created_at = now() - interval '31 days' where id <> @recent;
             """, new { pending, recent });
 
@@ -257,6 +257,55 @@ public class DeliveryTests
         Assert.False(await IsOldAsync("enabled = false"));
         Assert.False(await IsOldAsync("enabled = true, circuit_open_until = now() + interval '1 minute'"));
         Assert.True(await IsOldAsync("circuit_open_until = now() - interval '1 minute'"));
+    }
+
+    [Fact]
+    public async Task A_large_backlog_is_fast_also_when_the_statistics_are_old()
+    {
+        await using var system = await TestSystem.StartAsync();
+        var tenant = await system.CreateTenantAsync();
+        var (endpoint, _) = await tenant.AddEndpointAsync("http://example.com/", maxConcurrency: 100);
+        for (var i = 0; i < 20; i++) await tenant.AddEndpointAsync("http://example.com/idle", ["other"]);
+        await using var db = await system.Db.OpenConnectionAsync();
+        // The statistics say that nothing is pending. Then a replay puts all deliveries in the queue.
+        await db.ExecuteAsync("""
+            alter table deliveries set (autovacuum_enabled = false);
+            insert into events (id, tenant_id, type, body, request_hash, created_at)
+            select gen_random_uuid(), tenant_id, 'a', '{}', '', now() - interval '40 days' from endpoints, generate_series(1, 150000) where id = @endpoint;
+            insert into deliveries (id, tenant_id, event_id, endpoint_id, status, completed_at)
+            select gen_random_uuid(), tenant_id, id, @endpoint, 'dead', now() from events;
+            """, new { endpoint });
+        await db.ExecuteAsync("vacuum analyze");
+        await db.ExecuteAsync("""
+            update deliveries set status = 'pending', next_attempt_at = now(), completed_at = null;
+            insert into events (id, tenant_id, type, body, request_hash, created_at)
+            select gen_random_uuid(), tenant_id, 'a', '{}', '', now() - interval '50 days' from endpoints, generate_series(1, 1000) where id = @endpoint;
+            """, new { endpoint });
+        using var host = Hookline.Worker.WorkerProgram.Build([], b =>
+            Microsoft.Extensions.Configuration.MemoryConfigurationBuilderExtensions.AddInMemoryCollection(b.Configuration, system.Settings));
+        var queue = host.Services.GetRequiredService<DeliveryQueue>();
+
+        var clock = Stopwatch.StartNew();
+        Assert.Equal(100, (await queue.ClaimAsync(200, new Dictionary<Guid, int>(), default)).Count);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(1), $"The claim took {clock.Elapsed}.");
+        clock.Restart();
+        Assert.Equal(1000, await queue.DeleteExpiredAsync(1000, default));
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(1), $"The cleanup took {clock.Elapsed}.");
+    }
+
+    [Theory]
+    [InlineData("Host=x", 30)]
+    [InlineData("Host=x;Maximum Pool Size=100", 100)]
+    [InlineData("Host=x;MaxPoolSize=7", 7)]
+    public void The_connection_string_can_change_the_limit_of_connections(string connectionString, int limit)
+    {
+        using var host = Hookline.Worker.WorkerProgram.Build([], b =>
+            Microsoft.Extensions.Configuration.MemoryConfigurationBuilderExtensions.AddInMemoryCollection(b.Configuration, new Dictionary<string, string?>
+            {
+                ["Hookline:ConnectionString"] = connectionString, ["Hookline:MasterKey"] = Convert.ToBase64String(new byte[32]),
+            }));
+        var used = host.Services.GetRequiredService<Npgsql.NpgsqlDataSource>().ConnectionString;
+        Assert.Equal(limit, new Npgsql.NpgsqlConnectionStringBuilder(used).MaxPoolSize);
     }
 
     [Fact]

@@ -1,3 +1,5 @@
+using Npgsql;
+
 namespace Hookline.Core;
 
 /// <summary>The settings of the section <c>Hookline</c> (environment: <c>Hookline__Name</c>).</summary>
@@ -38,6 +40,17 @@ public sealed class HooklineOptions
 
     /// <summary>Events older than this are deleted, if no enabled endpoint waits for them.</summary>
     public TimeSpan Retention { get; set; } = TimeSpan.FromDays(30);
+
+    /// <summary>
+    /// The default of Npgsql is 100 connections for each program, and the default of PostgreSQL is 100 for all of them.
+    /// So a program gets 30, if the connection string does not have its own limit.
+    /// </summary>
+    internal string LimitedConnectionString()
+    {
+        var builder = new NpgsqlConnectionStringBuilder(ConnectionString);
+        if (!builder.Keys.Cast<string>().Contains("Maximum Pool Size")) builder.MaxPoolSize = 30;
+        return builder.ConnectionString;
+    }
 
     public string? Validate()
     {

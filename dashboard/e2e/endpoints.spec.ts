@@ -145,3 +145,36 @@ test('a slow old answer does not replace a newer one', async ({ signedIn: page, 
     await page.waitForTimeout(50);
   }
 });
+
+test('an edit changes only the fields that the person changed', async ({ signedIn: page, tenant }) => {
+  const id = await tenant.addEndpoint(HEALTHY, { eventTypes: ['a', 'b'] });
+  await page.goto('/#/endpoints');
+  await page.getByRole('button', { name: 'Edit' }).click();
+  // The keyboard can start immediately.
+  await expect(page.getByLabel('URL')).toBeFocused();
+  await tenant.changeEndpoint(id, { maxConcurrency: 99, eventTypes: ['c'] });
+  await page.getByLabel('Description').fill('Order service');
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect(row(page, HEALTHY)).toContainText('Order service · c · up to 99 at a time');
+
+  await page.getByRole('button', { name: 'Edit' }).click();
+  await page.getByLabel('Event types').fill('');
+  await page.getByLabel('Requests at the same time').fill('5');
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect(row(page, HEALTHY)).toContainText('Order service · All events · up to 5 at a time');
+});
+
+test('Replay dead does not use the clock of the computer', async ({ signedIn: page, tenant }) => {
+  await tenant.addPausedEndpoint();
+  await page.clock.install({ time: new Date(Date.now() - 26 * 3_600_000) });
+  await page.goto('/#/endpoints');
+  await page.getByRole('button', { name: 'Replay dead' }).click();
+  await expect(page.getByRole('link', { name: '2 waiting' })).toBeVisible();
+});
+
+test('a first load that fails does not show "Loading…"', async ({ signedIn: page }) => {
+  await page.route('**/v1/endpoints', (route) => route.fulfill({ status: 503, body: '' }));
+  await page.goto('/#/endpoints');
+  await expect(page.getByRole('alert')).toHaveText('The API answered 503.');
+  await expect(page.getByText('Not loaded.')).toBeVisible();
+});

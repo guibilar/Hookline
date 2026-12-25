@@ -1,5 +1,5 @@
 import { HttpClient } from '@angular/common/http';
-import { Component, ElementRef, computed, inject, signal, viewChild } from '@angular/core';
+import { Component, ElementRef, Injector, afterNextRender, computed, inject, signal, viewChild } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { finalize } from 'rxjs';
 import { Endpoint, errorText, poll, relative, shortUrl } from './api';
@@ -60,7 +60,7 @@ type Dialog =
           </div>
         </li>
       } @empty {
-        <li class="empty">{{ loaded() ? 'No endpoints yet. Add one to receive events.' : 'Loading…' }}</li>
+        <li class="empty">{{ loaded() ? 'No endpoints yet. Add one to receive events.' : loadError() ? 'Not loaded.' : 'Loading…' }}</li>
       }
     </ul>
 
@@ -110,6 +110,7 @@ type Dialog =
 })
 export class EndpointsPage {
   private readonly http = inject(HttpClient);
+  private readonly injector = inject(Injector);
   private readonly box = viewChild.required<ElementRef<HTMLDialogElement>>('box');
   protected readonly shortUrl = shortUrl;
   protected readonly rows = signal<Endpoint[]>([]);
@@ -153,7 +154,8 @@ export class EndpointsPage {
   protected open(dialog: Dialog) {
     this.dialogError.set('');
     this.dialog.set(dialog);
-    if (!this.box().nativeElement.open) this.box().nativeElement.showModal();
+    // The browser puts the focus in the first field when the dialog opens, so the fields must be there before it.
+    afterNextRender(() => this.box().nativeElement.open || this.box().nativeElement.showModal(), { injector: this.injector });
   }
 
   /** The secret is not shown again, so only "Done" closes it. Browsers without "closedby" use this event for Escape. */
@@ -169,7 +171,12 @@ export class EndpointsPage {
     const target = this.target();
     this.busy.set(true);
     if (target) {
-      this.http.patch(`/v1/endpoints/${target.id}`, body).pipe(finalize(() => this.busy.set(false))).subscribe({
+      // Only the fields that the person changed: another person can have changed the others in the meantime.
+      const before: typeof body = { ...target };
+      const changes = Object.fromEntries(
+        Object.entries(body).filter(([field, value]) => String(value) !== String(before[field as keyof typeof body])),
+      );
+      this.http.patch(`/v1/endpoints/${target.id}`, changes).pipe(finalize(() => this.busy.set(false))).subscribe({
         next: () => {
           this.box().nativeElement.close();
           this.load();
@@ -202,9 +209,7 @@ export class EndpointsPage {
   }
 
   protected replayDead(e: Endpoint) {
-    // The end is a little in the future, because the clock of the server can be ahead.
-    const to = new Date(Date.now() + 3_600_000).toISOString();
-    this.run(this.http.post(`/v1/endpoints/${e.id}/replay`, { from: '2000-01-01T00:00:00Z', to }));
+    this.run(this.http.post(`/v1/endpoints/${e.id}/replay`, { from: '2000-01-01T00:00:00Z' }));
   }
 
   private run(request: ReturnType<HttpClient['post']>) {

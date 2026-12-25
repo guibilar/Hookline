@@ -32,3 +32,31 @@ test('the browser permits all parts of the page, and does not keep an old page',
   await expect(page.locator('.top')).toHaveCSS('display', 'flex');
   expect(problems).toEqual([]);
 });
+
+test('a late answer for an old key does not end the new session', async ({ page, tenant }) => {
+  let refuse = () => {};
+  const late = new Promise<void>((resolve) => (refuse = resolve));
+  await page.route('**/v1/**', async (route) => {
+    if (route.request().headers()['authorization'] !== 'Bearer hk_old') return route.continue();
+    await late;
+    await route.fulfill({ status: 401, body: '' }).catch(() => {});
+  });
+  await page.goto('/');
+  for (const key of ['hk_old', tenant.key]) {
+    await page.getByLabel('API key').fill(key);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await expect(page.getByRole('heading', { name: 'Deliveries' })).toBeVisible();
+    if (key === 'hk_old') await page.getByRole('button', { name: 'Sign out' }).click();
+  }
+  refuse();
+  await page.waitForTimeout(500);
+  await expect(page.getByRole('heading', { name: 'Deliveries' })).toBeVisible();
+});
+
+test('each page has its own title', async ({ signedIn: page, tenant }) => {
+  const id = await tenant.send('order.paid');
+  for (const [path, title] of [['deliveries', 'Deliveries'], ['endpoints', 'Endpoints'], [`events/${id}`, 'Event']]) {
+    await page.goto(`/#/${path}`);
+    await expect(page).toHaveTitle(`${title} · Hookline`);
+  }
+});

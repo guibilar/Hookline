@@ -143,6 +143,53 @@ public class ApiTests
     }
 
     [Fact]
+    public async Task Without_a_free_connection_the_API_answers_503()
+    {
+        await using var system = await TestSystem.StartAsync(("ConnectionOptions", "Maximum Pool Size=1;Timeout=1"));
+        var tenant = await system.CreateTenantAsync();
+        await using var db = await system.Db.OpenConnectionAsync();
+        await using var tx = await db.BeginTransactionAsync();
+        await db.ExecuteAsync("lock table events", transaction: tx);
+        // The first request waits for the lock and holds the only connection of the API.
+        var first = tenant.PostEventAsync();
+        await Wait.ForAsync(async () => await db.ExecuteScalarAsync<bool>("select exists (select 1 from pg_locks where not granted)", transaction: tx), () => "No request waits.");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await tenant.PostEventAsync()).StatusCode);
+        await tx.RollbackAsync();
+        Assert.Equal(HttpStatusCode.Accepted, (await first).StatusCode);
+    }
+
+    [Fact]
+    public async Task A_key_whose_event_is_deleted_at_the_same_moment_is_accepted()
+    {
+        await using var system = await TestSystem.StartAsync();
+        var tenant = await system.CreateTenantAsync();
+        await using var db = await system.Db.OpenConnectionAsync();
+        using var end = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        var requests = Enumerable.Range(0, 8).Select(async _ =>
+        {
+            while (!end.IsCancellationRequested) Assert.Equal(HttpStatusCode.Accepted, (await tenant.PostEventAsync(key: "same")).StatusCode);
+        }).ToList();
+        while (!end.IsCancellationRequested) await db.ExecuteAsync("delete from events");
+        await Task.WhenAll(requests);
+    }
+
+    [Fact]
+    public async Task A_replay_needs_a_start_but_no_end()
+    {
+        await using var system = await TestSystem.StartAsync();
+        var tenant = await system.CreateTenantAsync();
+        var (id, _) = await tenant.AddEndpointAsync("http://example.com/");
+        await tenant.SendEventAsync();
+        await using var db = await system.Db.OpenConnectionAsync();
+        await db.ExecuteAsync("update deliveries set status = 'dead', completed_at = now()");
+        var path = $"/v1/endpoints/{id}/replay";
+        Assert.Equal(HttpStatusCode.BadRequest, (await tenant.Client.PostAsJsonAsync(path, new { })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await tenant.Client.PostAsJsonAsync(path, new { from = "2020-01-02T00:00:00Z", to = "2020-01-01T00:00:00Z" })).StatusCode);
+        var replay = await TestTenant.ReadAsync(await tenant.Client.PostAsJsonAsync(path, new { from = "2020-01-01T00:00:00Z" }));
+        Assert.Equal(1, replay.GetProperty("count").GetInt32());
+    }
+
+    [Fact]
     public async Task Health_shows_that_the_database_is_missing()
     {
         await using var system = await TestSystem.StartAsync();

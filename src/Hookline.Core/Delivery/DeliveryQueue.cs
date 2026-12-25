@@ -49,13 +49,14 @@ public sealed class DeliveryQueue(NpgsqlDataSource db, SecretProtector protector
         // Step 1: lock the endpoints that have work. Other workers skip them, so no two workers count the free
         // places of one endpoint at the same time. NO KEY UPDATE does not block the insert of new deliveries.
         // The count here only keeps full endpoints out of the 100; the count that decides is in step 2.
+        // "(select true … limit 1)" and not "exists": see "The queries do not trust the statistics" in the design.
         var endpoints = (await connection.QueryAsync<EndpointRow>(new CommandDefinition("""
             select e.id, e.tenant_id, e.url, case when e.circuit_open_until is null then e.max_concurrency else 1 end as capacity
             from endpoints e
             where e.enabled and e.tenant_id <> all(@full)
               and (e.circuit_open_until is null or e.circuit_open_until <= now())
-              and exists (select 1 from deliveries d
-                          where d.endpoint_id = e.id and d.status = 'pending' and d.next_attempt_at <= now())
+              and (select true from deliveries d
+                   where d.endpoint_id = e.id and d.status = 'pending' and d.next_attempt_at <= now() limit 1)
               and (select count(*) from deliveries d
                    where d.endpoint_id = e.id and d.lease_token is not null and d.next_attempt_at > now())
                   < case when e.circuit_open_until is null then e.max_concurrency else 1 end
@@ -94,8 +95,11 @@ public sealed class DeliveryQueue(NpgsqlDataSource db, SecretProtector protector
             update deliveries d
             set expired_leases = d.expired_leases + (d.lease_token is not null)::int,
                 lease_token = gen_random_uuid(), next_attempt_at = now() + make_interval(secs => @lease)
-            from picked p, events ev
-            where d.id = p.id and ev.id = d.event_id and d.status = 'pending' and d.next_attempt_at <= now()
+            from events ev
+            -- A slow worker can complete the delivery at this moment, so the state is checked again. "completed_at is
+            -- null" is the same as "pending", but it keeps the planner from a scan of all pending deliveries.
+            where d.id = any(array(select id from picked)) and ev.id = d.event_id
+              and d.completed_at is null and d.next_attempt_at <= now()
             returning d.id, d.event_id, d.endpoint_id, d.tenant_id, d.lease_token, d.attempt_count, d.created_at,
                       ev.body, ev.type, ev.trace_parent
             """,
@@ -221,8 +225,8 @@ public sealed class DeliveryQueue(NpgsqlDataSource db, SecretProtector protector
             delete from events where id in (
                 select e.id from events e
                 where e.created_at < now() - make_interval(secs => @retention)
-                  and not exists (select 1 from deliveries d join endpoints ep on ep.id = d.endpoint_id
-                                  where d.event_id = e.id and d.status = 'pending' and ep.enabled)
+                  and (select true from deliveries d join endpoints ep on ep.id = d.endpoint_id
+                       where d.event_id = e.id and d.completed_at is null and ep.enabled limit 1) is null
                 order by e.created_at limit @batch
                 for update skip locked)
             """, new { retention = options.Value.Retention.TotalSeconds, batch }, cancellationToken: ct));

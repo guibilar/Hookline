@@ -16,7 +16,12 @@ export const appConfig: ApplicationConfig = {
           const key = session.key();
           return next(
             key ? request.clone({ setHeaders: { Authorization: `Bearer ${key}` } }) : request,
-          ).pipe(tap({ error: (e) => e.status === 401 && session.reject() }));
+          ).pipe(
+            tap({
+              // A late answer for an old key must not end the session of a new one.
+              error: (e) => e.status === 401 && key === session.key() && session.reject(),
+            }),
+          );
         },
       ]),
     ),
