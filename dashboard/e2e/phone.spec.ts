@@ -34,6 +34,8 @@ test('long names do not make the page wider than the screen', async ({ signedIn:
     for (const path of ['deliveries', 'endpoints', `events/${id}`]) {
       await page.goto(`/#/${path}`);
       await expect(page.getByText(type).first()).toBeVisible();
+      // The system font is different on each computer. More space between the letters is the same as a wide font.
+      await page.addStyleTag({ content: '* { letter-spacing: 0.08em; }' });
       expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth), `${path} at ${width}`).toBeLessThanOrEqual(0);
     }
   }
